@@ -35,7 +35,6 @@ db_pool = None
 
 active_mines_games = {}
 active_reis = {}     # user_id -> {cost, bet, is_demo, ts}
-active_cow = {}      # user_id -> {bet, is_demo, step, ts}
 STALE_SECONDS = 600  # если игра «висит» > 10 минут — считаем протухшей
 
 SELL_RATE = 0.90
@@ -81,6 +80,15 @@ async def init_db():
                 name TEXT,
                 price DOUBLE PRECISION,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS cow_games (
+                user_id BIGINT PRIMARY KEY,
+                bet DOUBLE PRECISION,
+                step INT DEFAULT 0,
+                is_demo BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
 
@@ -327,11 +335,9 @@ async def api_reis_bet(request):
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
     now = time.time()
-    # если висит старая игра — возвращаем ставку и чистим
     if user_id in active_reis:
         old = active_reis.pop(user_id)
         if now - old.get("ts", 0) < STALE_SECONDS:
-            # активная игра есть, но новая попытка — возвращаем старую ставку (безопасно)
             try: await update_balance(user_id, old["cost"], old["is_demo"])
             except Exception as e: logging.error(f"[REIS] refund error: {e}")
     data = await request.json()
@@ -511,7 +517,7 @@ async def api_plinko_play(request):
     })
 
 # ============================================================
-# КОРОВКА
+# КОРОВКА (хранение активной игры в БД)
 # ============================================================
 COW_N = 25
 def cow_pr(k: int) -> float:
@@ -527,59 +533,62 @@ async def api_cow_start(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
-    now = time.time()
-    # если висит старая игра — возвращаем ставку и чистим (безопасно)
-    if user_id in active_cow:
-        old = active_cow.pop(user_id)
-        if now - old.get("ts", 0) < STALE_SECONDS:
-            try: await update_balance(user_id, old["bet"], old["is_demo"])
-            except Exception as e: logging.error(f"[COW] refund error: {e}")
     data = await request.json()
     try: bet = float(data.get("bet", 0))
     except Exception: return web.json_response({"error": "Invalid params"}, status=400)
     if bet < 0.1 or bet > 3:
         return web.json_response({"error": "Invalid params"}, status=400)
     is_demo = bool(data.get("is_demo", False))
-    db_user = await get_user(user_id)
-    if (db_user["demo_balance"] if is_demo else db_user["balance"]) < bet:
-        return web.json_response({"error": "Insufficient funds"}, status=400)
-    new_bal = await update_balance(user_id, -bet, is_demo)
-    active_cow[user_id] = {"bet": bet, "is_demo": is_demo, "step": 0, "ts": now}
+    async with db_pool.acquire() as conn:
+        old = await conn.fetchrow("SELECT bet, is_demo FROM cow_games WHERE user_id = $1", user_id)
+        if old:
+            await conn.execute("DELETE FROM cow_games WHERE user_id = $1", user_id)
+            try: await update_balance(user_id, old["bet"], old["is_demo"])
+            except Exception as e: logging.error(f"[COW] refund error: {e}")
+        db_user = await get_user(user_id)
+        if (db_user["demo_balance"] if is_demo else db_user["balance"]) < bet:
+            return web.json_response({"error": "Insufficient funds"}, status=400)
+        new_bal = await update_balance(user_id, -bet, is_demo)
+        await conn.execute(
+            "INSERT INTO cow_games (user_id, bet, step, is_demo) VALUES ($1, $2, 0, $3)",
+            user_id, bet, is_demo
+        )
     return web.json_response({"status": "success", "new_balance": new_bal})
 
 async def api_cow_step(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
-    if user_id not in active_cow:
-        return web.json_response({"error": "Сначала начните игру"}, status=400)
     data = await request.json()
     try: step = int(data.get("step", 0))
     except Exception: return web.json_response({"error": "Invalid params"}, status=400)
-    game = active_cow[user_id]
-    if step != game["step"] + 1 or step > COW_N:
-        return web.json_response({"error": "Invalid params"}, status=400)
-    passed = random.random() < cow_pr(step)
-    if passed:
-        game["step"] = step
-    else:
-        active_cow.pop(user_id, None)
+    async with db_pool.acquire() as conn:
+        game = await conn.fetchrow("SELECT bet, step, is_demo FROM cow_games WHERE user_id = $1", user_id)
+        if not game:
+            return web.json_response({"error": "Сначала начните игру"}, status=400)
+        if step != game["step"] + 1 or step > COW_N:
+            return web.json_response({"error": "Invalid params"}, status=400)
+        passed = random.random() < cow_pr(step)
+        if passed:
+            await conn.execute("UPDATE cow_games SET step = $1 WHERE user_id = $2", step, user_id)
+        else:
+            await conn.execute("DELETE FROM cow_games WHERE user_id = $1", user_id)
     return web.json_response({"pass": passed, "step": step, "next_x": COW_XS[step] if passed else None})
 
 async def api_cow_cash(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
-    if user_id not in active_cow:
-        return web.json_response({"error": "Нет активной игры"}, status=400)
     data = await request.json()
-    try:
-        step = int(data.get("step", 0))
-    except Exception:
-        return web.json_response({"error": "Invalid params"}, status=400)
-    game = active_cow.pop(user_id)
-    if step < 0 or step > game["step"] or step > COW_N:
-        return web.json_response({"error": "Invalid params"}, status=400)
+    try: step = int(data.get("step", 0))
+    except Exception: return web.json_response({"error": "Invalid params"}, status=400)
+    async with db_pool.acquire() as conn:
+        game = await conn.fetchrow("SELECT bet, step, is_demo FROM cow_games WHERE user_id = $1", user_id)
+        if not game:
+            return web.json_response({"error": "Нет активной игры"}, status=400)
+        if step < 0 or step > game["step"] or step > COW_N:
+            return web.json_response({"error": "Invalid params"}, status=400)
+        await conn.execute("DELETE FROM cow_games WHERE user_id = $1", user_id)
     payout = round(game["bet"] * COW_XS[step], 2)
     new_bal = await update_balance(user_id, payout, game["is_demo"])
     return web.json_response({"status": "success", "payout": payout, "x": COW_XS[step], "new_balance": new_bal})
