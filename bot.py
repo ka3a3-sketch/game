@@ -113,7 +113,7 @@ def calculate_mines_multiplier(total_tiles, mines, revealed):
     for i in range(revealed): probability *= (total_tiles - mines - i) / (total_tiles - i)
     return max(0.80, round((1.0 / probability) * 0.90, 2))
 
-# --- ПРАЙС ПОДАРКОВ (обновление каждые 2 часа) ---
+# --- ПРАЙС ПОДАРКОВ ---
 GIFT_SLUGS = [
     ("bigyear","Big Year"),("icecream","Ice Cream"),("candycane","Candy Cane"),("homemadecake","Homemade Cake"),
     ("stellarrocket","Stellar Rocket"),("lushbouquet","Lush Bouquet"),("santahat","Santa Hat"),("berrybox","Berry Box"),
@@ -128,7 +128,6 @@ GIFT_SLUGS = [
     ("resistancedog","Resistance Dog"),("heartlocket","Heart Locket"),("intelligencecup","Intelligence Cup"),
     ("algorithmcup","Algorithm Cup"),("plushpepe","Plush Pepe"),
 ]
-# Фолбэк-прайс (если Fragment недоступен) — те же значения, что были
 FALLBACK_PRICES = {
     "bigyear":5,"icecream":5,"candycane":5,"homemadecake":6,"stellarrocket":6,"lushbouquet":7,"santahat":7,"berrybox":10,
     "hangingstar":11,"crystalball":14,"flyingbroom":14,"lovepotion":16,"trappedheart":18,"skystilettos":20,"cupidcharm":25,
@@ -140,18 +139,11 @@ FALLBACK_PRICES = {
 }
 
 async def fetch_fragment_price(session, slug):
-    """
-    Пытаемся достать минимальный лот с Fragment.
-    Официального публичного API цен нет — парсим страницу подарка.
-    Если не вышло — возвращаем None (тогда останется fallback/старое значение).
-    """
     url = f"https://fragment.com/gift/{slug}"
     try:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-            if resp.status != 200:
-                return None
+            if resp.status != 200: return None
             html = await resp.text()
-        # Ищем что-то вроде "от 5" / "from 5" / price в JSON-блоке
         m = re.search(r'"min_price"\s*:\s*"?([0-9.]+)"?', html)
         if m: return float(m.group(1))
         m = re.search(r'class="tm-section-header__price"[^>]*>\s*([0-9.]+)', html)
@@ -164,13 +156,11 @@ async def fetch_fragment_price(session, slug):
         return None
 
 async def update_prices_once():
-    """Один проход обновления цен по всем подаркам. Сохраняет в gift_prices."""
     async with aiohttp.ClientSession() as session:
         updated = 0
         for slug, name in GIFT_SLUGS:
             price = await fetch_fragment_price(session, slug)
-            if price is None:
-                continue
+            if price is None: continue
             async with db_pool.acquire() as conn:
                 await conn.execute("""
                     INSERT INTO gift_prices (slug, name, price, updated_at)
@@ -178,28 +168,22 @@ async def update_prices_once():
                     ON CONFLICT (slug) DO UPDATE SET price = EXCLUDED.price, name = EXCLUDED.name, updated_at = CURRENT_TIMESTAMP
                 """, slug, name, price)
             updated += 1
-            await asyncio.sleep(0.3)  # вежливо к Fragment
+            await asyncio.sleep(0.3)
         logging.info(f"[PRICE] Обновлено {updated}/{len(GIFT_SLUGS)} подарков")
 
 async def price_updater_loop():
-    """Фоновая задача: обновлять цены каждые 2 часа."""
-    # Заполняем fallback при старте, если таблица пустая
     async with db_pool.acquire() as conn:
         cnt = await conn.fetchval("SELECT COUNT(*) FROM gift_prices")
         if cnt == 0:
             for slug, name in GIFT_SLUGS:
-                price = FALLBACK_PRICES.get(slug, 1)
                 await conn.execute("""
                     INSERT INTO gift_prices (slug, name, price) VALUES ($1, $2, $3)
                     ON CONFLICT (slug) DO NOTHING
-                """, slug, name, price)
-            logging.info("[PRICE] Заполнен fallback-прайс")
+                """, slug, name, FALLBACK_PRICES.get(slug, 1))
     while True:
-        try:
-            await update_prices_once()
-        except Exception as e:
-            logging.error(f"[PRICE] Ошибка обновления: {e}")
-        await asyncio.sleep(2 * 60 * 60)  # 2 часа
+        try: await update_prices_once()
+        except Exception as e: logging.error(f"[PRICE] Ошибка: {e}")
+        await asyncio.sleep(2 * 60 * 60)
 
 # --- API ---
 async def api_get_balance(request):
@@ -293,7 +277,7 @@ async def api_mines_cashout(request):
     board_copy = game["board"]; del active_mines_games[user_id]
     return web.json_response({"status": "cashed_out", "winnings": winnings, "board": board_copy, "new_balance": new_bal})
 
-# --- ICE UPGRADE ---
+# --- ICE UPGRADE (старый) ---
 async def api_upgrade_play_ice(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -364,11 +348,9 @@ async def api_reis_play(request):
 
 # --- АПГРЕЙД-КОЛЕСО ---
 async def api_giftwheel_prices(request):
-    """Отдаёт текущий прайс (slug, name, price)."""
     async with db_pool.acquire() as conn:
         rows = await conn.fetch("SELECT slug, name, price FROM gift_prices ORDER BY price ASC")
     if not rows:
-        # fallback, если таблица ещё пустая
         return web.json_response({"prices": [
             {"slug": s, "name": n, "price": FALLBACK_PRICES.get(s, 1)} for s, n in GIFT_SLUGS
         ]})
@@ -443,6 +425,240 @@ async def api_giftwheel_sell(request):
     new_bal = await update_balance(user_id, total, is_demo=False)
     return web.json_response({"status": "success", "amount": round(total, 2), "new_balance": new_bal})
 
+# ============================================================
+# ICE ARENA — настоящий WebSocket PvP, без ботов,
+# таймер запускается только при >= 2 реальных игроках
+# ============================================================
+ARENA_COLORS = ["#3b82f6", "#a855f7", "#10b981", "#f59e0b", "#ef4444", "#06b6d4", "#ec4899", "#84cc16"]
+
+arena_room = {
+    "state": "WAITING",   # WAITING | SPINNING | FINISHED
+    "players": {},        # user_id -> {name, color, bet}
+    "timer": 15,
+    "timer_task": None,
+    "lock": asyncio.Lock(),
+}
+arena_connections = {}    # ws -> {user_id, name}   (авторизованные соединения)
+
+def arena_pick_color(used):
+    for c in ARENA_COLORS:
+        if c not in used:
+            return c
+    return ARENA_COLORS[0]
+
+async def arena_broadcast(payload: dict, only_user_ids=None):
+    msg = json.dumps(payload, ensure_ascii=False)
+    dead = []
+    for ws, info in list(arena_connections.items()):
+        if only_user_ids is not None and info["user_id"] not in only_user_ids:
+            continue
+        try:
+            if ws.closed:
+                dead.append(ws); continue
+            await ws.send_str(msg)
+        except Exception:
+            dead.append(ws)
+    for ws in dead:
+        arena_connections.pop(ws, None)
+
+def arena_room_state_payload():
+    players = []
+    for uid, p in arena_room["players"].items():
+        players.append({"id": uid, "name": p["name"], "color": p["color"], "bet": p["bet"]})
+    total = sum(p["bet"] for p in arena_room["players"].values())
+    return {
+        "type": "ROOM_UPDATE",
+        "players": players,
+        "totalBank": round(total, 2),
+        "state": arena_room["state"],
+    }
+
+async def arena_stop_timer():
+    task = arena_room.get("timer_task")
+    if task and not task.done():
+        task.cancel()
+    arena_room["timer_task"] = None
+    arena_room["timer"] = 15
+
+async def arena_timer_loop():
+    try:
+        arena_room["timer"] = 15
+        while arena_room["timer"] > 0:
+            await arena_broadcast({"type": "TIMER_UPDATE", "timer": arena_room["timer"]})
+            await asyncio.sleep(1)
+            arena_room["timer"] -= 1
+        # время вышло — крутим
+        await arena_trigger_spin()
+    except asyncio.CancelledError:
+        pass
+    except Exception as e:
+        logging.error(f"[ARENA] timer error: {e}")
+
+async def arena_trigger_spin():
+    async with arena_room["lock"]:
+        if arena_room["state"] != "WAITING":
+            return
+        players = dict(arena_room["players"])
+        if len(players) < 2:
+            await arena_stop_timer()
+            await arena_broadcast(arena_room_state_payload())
+            return
+        arena_room["state"] = "SPINNING"
+        total = sum(p["bet"] for p in players.values())
+        # взвешенный выбор победителя
+        r = random.random() * total
+        acc = 0.0
+        winner_id = None
+        for uid, p in players.items():
+            acc += p["bet"]
+            if r <= acc:
+                winner_id = uid
+                break
+        if winner_id is None:
+            winner_id = list(players.keys())[-1]
+        winner = players[winner_id]
+        net_win = round(total * 0.95, 2)  # 5% комиссия дома
+
+        # начисляем победителю (ставки уже списаны при JOIN)
+        try:
+            await update_balance(winner_id, net_win, is_demo=False)
+        except Exception as e:
+            logging.error(f"[ARENA] payout error: {e}")
+
+        # случайная точка остановки — в секторе победителя
+        current_x = 0.0
+        sx_start = 0.0
+        sx_end = 0.0
+        for uid, p in players.items():
+            w = 340.0 * (p["bet"] / total)
+            if uid == winner_id:
+                sx_start = current_x; sx_end = current_x + w
+                break
+            current_x += w
+        stop_x = round(random.uniform(sx_start + 2, max(sx_start + 3, sx_end - 2)), 2)
+
+        await arena_broadcast({
+            "type": "SPIN_START",
+            "stopX": stop_x,
+            "winnerId": winner_id,
+            "winnerName": winner["name"],
+            "netWin": net_win,
+            "totalBank": round(total, 2),
+        })
+
+        # каждому — свежий баланс
+        for ws, info in list(arena_connections.items()):
+            try:
+                bal = await get_user(info["user_id"])
+                await ws.send_str(json.dumps({"type": "BALANCE_UPDATE", "new_balance": bal["balance"]}))
+            except Exception:
+                pass
+
+        # через 7 сек — сброс комнаты
+        await asyncio.sleep(7)
+        arena_room["state"] = "WAITING"
+        arena_room["players"] = {}
+        arena_room["timer"] = 15
+        await arena_broadcast({"type": "RESET_ROOM"})
+        await arena_broadcast(arena_room_state_payload())
+
+async def arena_ws_handler(request):
+    ws = web.WebSocketResponse(heartbeat=30)
+    await ws.prepare(request)
+    logging.info("[ARENA] WS connected")
+    try:
+        async for msg in ws:
+            if msg.type != aiohttp.WSMsgType.TEXT:
+                continue
+            try:
+                data = json.loads(msg.data)
+            except Exception:
+                continue
+            mtype = data.get("type")
+
+            if mtype == "AUTH":
+                init_data = data.get("initData", "")
+                user = validate_telegram_data(init_data)
+                if not user or "id" not in user:
+                    await ws.send_str(json.dumps({"type": "ERROR", "message": "Авторизация не удалась"}))
+                    await ws.close()
+                    return ws
+                arena_connections[ws] = {
+                    "user_id": int(user["id"]),
+                    "name": user.get("first_name") or user.get("username") or "Игрок",
+                }
+                await ws.send_str(json.dumps({"type": "AUTH_OK"}))
+                await ws.send_str(json.dumps(arena_room_state_payload()))
+                # если таймер уже идёт — отправим текущий
+                if arena_room["timer_task"] and not arena_room["timer_task"].done():
+                    await ws.send_str(json.dumps({"type": "TIMER_UPDATE", "timer": arena_room["timer"]}))
+                continue
+
+            if ws not in arena_connections:
+                await ws.send_str(json.dumps({"type": "ERROR", "message": "Сначала авторизуйтесь"}))
+                continue
+
+            info = arena_connections[ws]
+            user_id = info["user_id"]
+
+            if mtype == "JOIN_ARENA":
+                async with arena_room["lock"]:
+                    if arena_room["state"] != "WAITING":
+                        await ws.send_str(json.dumps({"type": "ERROR", "message": "Раунд уже идёт"}))
+                        continue
+                    if user_id in arena_room["players"]:
+                        await ws.send_str(json.dumps({"type": "ERROR", "message": "Вы уже в игре"}))
+                        continue
+                    try:
+                        bet = float(data.get("bet", 0))
+                    except Exception:
+                        bet = 0
+                    if bet < 0.25:
+                        await ws.send_str(json.dumps({"type": "ERROR", "message": "Минимальная ставка 0.25 GRAM"}))
+                        continue
+                    bal = await get_user(user_id)
+                    if bal["balance"] < bet:
+                        await ws.send_str(json.dumps({"type": "ERROR", "message": "Недостаточно GRAM"}))
+                        continue
+                    # списываем ставку
+                    new_bal = await update_balance(user_id, -bet, is_demo=False)
+                    used_colors = {p["color"] for p in arena_room["players"].values()}
+                    arena_room["players"][user_id] = {
+                        "name": info["name"],
+                        "color": arena_pick_color(used_colors),
+                        "bet": round(bet, 2),
+                    }
+                    await ws.send_str(json.dumps({"type": "BALANCE_UPDATE", "new_balance": new_bal}))
+                    await arena_broadcast(arena_room_state_payload())
+                    # запускаем таймер только если >= 2 игроков и таймер ещё не идёт
+                    if len(arena_room["players"]) >= 2 and (
+                        not arena_room["timer_task"] or arena_room["timer_task"].done()
+                    ):
+                        arena_room["timer_task"] = asyncio.create_task(arena_timer_loop())
+                continue
+    except Exception as e:
+        logging.error(f"[ARENA] ws error: {e}")
+    finally:
+        # дисконнект
+        info = arena_connections.pop(ws, None)
+        if info:
+            user_id = info["user_id"]
+            async with arena_room["lock"]:
+                if user_id in arena_room["players"] and arena_room["state"] == "WAITING":
+                    # возвращаем ставку
+                    p = arena_room["players"].pop(user_id)
+                    try:
+                        await update_balance(user_id, p["bet"], is_demo=False)
+                    except Exception as e:
+                        logging.error(f"[ARENA] refund error: {e}")
+                    # если осталось < 2 — стоп таймер
+                    if len(arena_room["players"]) < 2:
+                        await arena_stop_timer()
+                    await arena_broadcast(arena_room_state_payload())
+                # если SPINNING — оставляем игрока в players до конца раунда
+        logging.info("[ARENA] WS closed")
+    return ws
+
 # --- БОТ ХЭНДЛЕРЫ ---
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
@@ -515,13 +731,15 @@ async def main():
     cors = aiohttp_cors.setup(app, defaults={"*": aiohttp_cors.ResourceOptions(allow_credentials=True, expose_headers="*", allow_headers="*")})
     for route in list(app.router.routes()): cors.add(route)
 
+    # WS-роут добавляем ПОСЛЕ cors, чтобы cors его не трогал
+    app.router.add_get('/api/arena/ws', arena_ws_handler)
+
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, WEB_SERVER_HOST, WEB_SERVER_PORT)
     await site.start()
     logging.info(f"API Server started at http://{WEB_SERVER_HOST}:{WEB_SERVER_PORT}")
 
-    # Запуск фонового обновления цен (каждые 2 часа)
     asyncio.create_task(price_updater_loop())
 
     await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Меню", web_app=WebAppInfo(url=GAME_URL)))
