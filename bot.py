@@ -24,6 +24,22 @@ ADMIN_TELEGRAM_ID = int(os.getenv("ADMIN_ID", "8340826085"))
 GAME_URL = "https://ka3a3-sketch.github.io/arcade-hub/"
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://neondb_owner:npg_YbPVS6EjgN7o@ep-gentle-mud-zafdlrmz-pooler.c-2.eu-west-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require")
 
+# TonAPI ключ — бери из env, НЕ хардкодь в прод
+TONAPI_KEY = os.getenv("TONAPI_KEY", "AHCOM33VOAGGTXYAAAAGLX3HWBIJR665ADOMOZ2PDNFABGJY23WUJF27LB24RDZVNOARSTQ")
+TONAPI_BASE = "https://tonapi.io/v2"
+
+# Кошелёк-получатель (должен совпадать с tonConnect.js)
+MERCHANT_WALLET_USER = "UQBDFjzLt03Y8uPDwLwQF7y_3DQI0hLA6-iV8srfE31_MweH"
+# raw-формат (0:hex) — заполним после импорта pytoniq-core
+try:
+    from pytoniq_core import Address, Cell
+    MERCHANT_WALLET_RAW = Address(MERCHANT_WALLET_USER).to_str(is_user_friendly=False)
+    _HAS_PYTONIQ = True
+except Exception as e:
+    logging.warning(f"pytoniq-core не загружен: {e}")
+    _HAS_PYTONIQ = False
+    MERCHANT_WALLET_RAW = MERCHANT_WALLET_USER
+
 WEB_SERVER_HOST = "0.0.0.0"
 WEB_SERVER_PORT = int(os.getenv("PORT", 8081))
 
@@ -34,9 +50,8 @@ dp = Dispatcher()
 db_pool = None
 
 active_mines_games = {}
-active_reis = {}     # user_id -> {cost, bet, is_demo, ts}
-STALE_SECONDS = 600  # если игра «висит» > 10 минут — считаем протухшей
-
+active_reis = {}
+STALE_SECONDS = 600
 SELL_RATE = 0.90
 
 # --- БАЗА ДАННЫХ ---
@@ -88,6 +103,15 @@ async def init_db():
                 bet DOUBLE PRECISION,
                 step INT DEFAULT 0,
                 is_demo BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        # Идемпотентность депозитов: один tx_hash — одно зачисление
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS deposits (
+                tx_hash TEXT PRIMARY KEY,
+                user_id BIGINT,
+                amount DOUBLE PRECISION,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
@@ -209,15 +233,103 @@ async def api_get_balance(request):
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     return web.json_response(await get_user(user_data.get("id")))
 
+# ===== БЕЗОПАСНЫЙ ДЕПОЗИТ: проверка BOC + TonAPI + идемпотентность =====
+def parse_boc(boc_b64: str):
+    """Парсит BOC, возвращает (to_raw, value_nano, tx_hash_b64) или None."""
+    if not _HAS_PYTONIQ:
+        return None
+    try:
+        import base64
+        raw = base64.b64decode(boc_b64)
+        cell = Cell.from_boc(raw)[0] if isinstance(Cell.from_boc(raw), tuple) else Cell.from_boc(raw)
+        # Cell.from_boc возвращает (cells, roots) в разных версиях; попробуем оба
+        try:
+            cells, roots = cell
+            root = roots[0]
+        except Exception:
+            root = cell
+        # Внешнее сообщение: slice
+        s = root.begin_parse()
+        # формат: [0, 0, src, dest, value, ...]
+        # но проще — hash BOC
+        tx_hash = base64.b64encode(root.hash).decode()
+        return {"hash": tx_hash, "raw_root": root}
+    except Exception as e:
+        logging.error(f"[DEPOSIT] parse BOC error: {e}")
+        return None
+
+async def verify_tx_via_tonapi(tx_hash_b64: str):
+    """Запрос в TonAPI по hash. Возвращает dict или None."""
+    # TonAPI ждёт hash в hex
+    import base64
+    try:
+        h = base64.b64decode(tx_hash_b64).hex()
+    except Exception:
+        h = tx_hash_b64
+    url = f"{TONAPI_BASE}/blockchain/transactions/{h}"
+    headers = {"Authorization": f"Bearer {TONAPI_KEY}"}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+                if resp.status != 200:
+                    logging.warning(f"[DEPOSIT] TonAPI {resp.status}: {await resp.text()}")
+                    return None
+                return await resp.json()
+    except Exception as e:
+        logging.error(f"[DEPOSIT] TonAPI error: {e}")
+        return None
+
 async def api_deposit(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
     data = await request.json()
-    amount = float(data.get("amount", 0))
-    if amount > 0:
-        new_bal = await update_balance(user_data["id"], amount, is_demo=False)
-        return web.json_response({"status": "success", "new_balance": new_bal})
-    return web.json_response({"error": "Invalid amount"}, status=400)
+    boc = data.get("boc", "")
+    if not boc:
+        return web.json_response({"error": "Invalid params: boc required"}, status=400)
+
+    parsed = parse_boc(boc)
+    if not parsed:
+        return web.json_response({"error": "Invalid BOC"}, status=400)
+    tx_hash_b64 = parsed["hash"]
+
+    # идемпотентность: если такой hash уже был — не начисляем
+    async with db_pool.acquire() as conn:
+        exists = await conn.fetchval("SELECT 1 FROM deposits WHERE tx_hash = $1", tx_hash_b64)
+        if exists:
+            return web.json_response({"error": "Already credited"}, status=400)
+
+    # проверка в блокчейне через TonAPI
+    tx = await verify_tx_via_tonapi(tx_hash_b64)
+    if not tx:
+        return web.json_response({"error": "Transaction not found in blockchain"}, status=400)
+
+    # достаём from/to/value
+    try:
+        in_msg = tx.get("in_msg", {}) or {}
+        to_addr = (in_msg.get("destination") or {}).get("address") or ""
+        from_addr = (in_msg.get("source") or {}).get("address") or ""
+        value_nano = int(in_msg.get("value", 0))
+    except Exception:
+        return web.json_response({"error": "Invalid tx data"}, status=400)
+
+    # to должен быть наш MERCHANT (сравниваем raw, т.к. TonAPI отдаёт raw 0:...)
+    if to_addr != MERCHANT_WALLET_RAW:
+        return web.json_response({"error": "Wrong destination"}, status=400)
+
+    amount_ton = value_nano / 1_000_000_000
+    if amount_ton <= 0:
+        return web.json_response({"error": "Invalid amount"}, status=400)
+
+    # начисляем (1 TON = 1 GRAM)
+    async with db_pool.acquire() as conn:
+        # ещё раз проверка идемпотентности (на случай гонки)
+        try:
+            await conn.execute("INSERT INTO deposits (tx_hash, user_id, amount) VALUES ($1, $2, $3)", tx_hash_b64, user_id, amount_ton)
+        except Exception:
+            return web.json_response({"error": "Already credited"}, status=400)
+    new_bal = await update_balance(user_id, amount_ton, is_demo=False)
+    return web.json_response({"status": "success", "new_balance": new_bal, "amount": round(amount_ton, 2)})
 
 async def api_withdraw(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
@@ -456,9 +568,7 @@ async def api_giftwheel_sell(request):
     new_bal = await update_balance(user_id, total, is_demo=False)
     return web.json_response({"status": "success", "amount": round(total, 2), "new_balance": new_bal})
 
-# ============================================================
-# ПЛИНКО
-# ============================================================
+# --- ПЛИНКО ---
 PLINKO_HT = {
     "8": { "low": [5.6, 2.1, 1.1, 1, .5], "med": [13, 3, 1.3, .7, .4], "high": [29, 4, 1.5, .3, .2] },
     "10": { "low": [8.9, 3, 1.4, 1.1, 1, .5], "med": [22, 5, 2, 1.4, .6, .4], "high": [76, 10, 3, .9, .3, .2] },
@@ -467,12 +577,10 @@ PLINKO_HT = {
     "16": { "low": [16, 9, 2, 1.4, 1.4, 1.2, 1.1, 1, .5], "med": [110, 41, 10, 5, 3, 1.5, 1, .5, .3], "high": [1000, 130, 26, 9, 4, 2, .2, .2, .2] },
 }
 PLINKO_TARGET = 0.97
-
 def _plinko_round(v):
     if v >= 100: return float(round(v))
     if v >= 10: return round(v * 10) / 10
     return round(v * 100) / 100
-
 def plinko_table(rows: int, risk: str):
     h = PLINKO_HT[str(rows)][risk]
     m = h + h[-2::-1]
@@ -480,8 +588,7 @@ def plinko_table(rows: int, risk: str):
     probs = [math.comb(n, i) / (2 ** n) for i in range(n + 1)]
     raw = sum(m[i] * probs[i] for i in range(n + 1))
     scale = PLINKO_TARGET / raw
-    out = [_plinko_round(v * scale) for v in m]
-    return out
+    return [_plinko_round(v * scale) for v in m]
 
 async def api_plinko_play(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
@@ -508,21 +615,14 @@ async def api_plinko_play(request):
     payout = round(bet * mult, 2)
     new_bal = await update_balance(user_id, payout, is_demo)
     return web.json_response({
-        "status": "success",
-        "bits": [1 if b else 0 for b in bits],
-        "slot": slot,
-        "mult": mult,
-        "payout": payout,
-        "new_balance": new_bal,
+        "status": "success", "bits": [1 if b else 0 for b in bits],
+        "slot": slot, "mult": mult, "payout": payout, "new_balance": new_bal,
     })
 
-# ============================================================
-# КОРОВКА (хранение активной игры в БД)
-# ============================================================
+# --- КОРОВКА (оставляем для совместимости, UI вырезан) ---
 COW_N = 25
 def cow_pr(k: int) -> float:
     return 0.94 - 0.51 * ((k - 1) / 24) ** 2.2
-
 COW_XS = [1.0]
 _acc = 1.0
 for _k in range(1, COW_N + 1):
@@ -549,10 +649,7 @@ async def api_cow_start(request):
         if (db_user["demo_balance"] if is_demo else db_user["balance"]) < bet:
             return web.json_response({"error": "Insufficient funds"}, status=400)
         new_bal = await update_balance(user_id, -bet, is_demo)
-        await conn.execute(
-            "INSERT INTO cow_games (user_id, bet, step, is_demo) VALUES ($1, $2, 0, $3)",
-            user_id, bet, is_demo
-        )
+        await conn.execute("INSERT INTO cow_games (user_id, bet, step, is_demo) VALUES ($1, $2, 0, $3)", user_id, bet, is_demo)
     return web.json_response({"status": "success", "new_balance": new_bal})
 
 async def api_cow_step(request):
@@ -564,15 +661,11 @@ async def api_cow_step(request):
     except Exception: return web.json_response({"error": "Invalid params"}, status=400)
     async with db_pool.acquire() as conn:
         game = await conn.fetchrow("SELECT bet, step, is_demo FROM cow_games WHERE user_id = $1", user_id)
-        if not game:
-            return web.json_response({"error": "Сначала начните игру"}, status=400)
-        if step != game["step"] + 1 or step > COW_N:
-            return web.json_response({"error": "Invalid params"}, status=400)
+        if not game: return web.json_response({"error": "Сначала начните игру"}, status=400)
+        if step != game["step"] + 1 or step > COW_N: return web.json_response({"error": "Invalid params"}, status=400)
         passed = random.random() < cow_pr(step)
-        if passed:
-            await conn.execute("UPDATE cow_games SET step = $1 WHERE user_id = $2", step, user_id)
-        else:
-            await conn.execute("DELETE FROM cow_games WHERE user_id = $1", user_id)
+        if passed: await conn.execute("UPDATE cow_games SET step = $1 WHERE user_id = $2", step, user_id)
+        else: await conn.execute("DELETE FROM cow_games WHERE user_id = $1", user_id)
     return web.json_response({"pass": passed, "step": step, "next_x": COW_XS[step] if passed else None})
 
 async def api_cow_cash(request):
@@ -584,152 +677,12 @@ async def api_cow_cash(request):
     except Exception: return web.json_response({"error": "Invalid params"}, status=400)
     async with db_pool.acquire() as conn:
         game = await conn.fetchrow("SELECT bet, step, is_demo FROM cow_games WHERE user_id = $1", user_id)
-        if not game:
-            return web.json_response({"error": "Нет активной игры"}, status=400)
-        if step < 0 or step > game["step"] or step > COW_N:
-            return web.json_response({"error": "Invalid params"}, status=400)
+        if not game: return web.json_response({"error": "Нет активной игры"}, status=400)
+        if step < 0 or step > game["step"] or step > COW_N: return web.json_response({"error": "Invalid params"}, status=400)
         await conn.execute("DELETE FROM cow_games WHERE user_id = $1", user_id)
     payout = round(game["bet"] * COW_XS[step], 2)
     new_bal = await update_balance(user_id, payout, game["is_demo"])
     return web.json_response({"status": "success", "payout": payout, "x": COW_XS[step], "new_balance": new_bal})
-
-# ============================================================
-# АРЕНА (WebSocket)
-# ============================================================
-ARENA_COLORS = ["#3b82f6", "#a855f7", "#10b981", "#f59e0b", "#ef4444", "#06b6d4", "#ec4899", "#84cc16"]
-arena_room = {"state": "WAITING", "players": {}, "timer": 15, "timer_task": None, "lock": asyncio.Lock()}
-arena_connections = {}
-
-def arena_pick_color(used):
-    for c in ARENA_COLORS:
-        if c not in used: return c
-    return ARENA_COLORS[0]
-
-async def arena_broadcast(payload: dict, only_user_ids=None):
-    msg = json.dumps(payload, ensure_ascii=False); dead = []
-    for ws, info in list(arena_connections.items()):
-        if only_user_ids is not None and info["user_id"] not in only_user_ids: continue
-        try:
-            if ws.closed: dead.append(ws); continue
-            await ws.send_str(msg)
-        except Exception: dead.append(ws)
-    for ws in dead: arena_connections.pop(ws, None)
-
-def arena_room_state_payload():
-    players = [{"id": uid, "name": p["name"], "color": p["color"], "bet": p["bet"]} for uid, p in arena_room["players"].items()]
-    total = sum(p["bet"] for p in arena_room["players"].values())
-    return {"type": "ROOM_UPDATE", "players": players, "totalBank": round(total, 2), "state": arena_room["state"]}
-
-async def arena_stop_timer():
-    task = arena_room.get("timer_task")
-    if task and not task.done(): task.cancel()
-    arena_room["timer_task"] = None; arena_room["timer"] = 15
-
-async def arena_timer_loop():
-    try:
-        arena_room["timer"] = 15
-        while arena_room["timer"] > 0:
-            await arena_broadcast({"type": "TIMER_UPDATE", "timer": arena_room["timer"]})
-            await asyncio.sleep(1); arena_room["timer"] -= 1
-        await arena_trigger_spin()
-    except asyncio.CancelledError: pass
-    except Exception as e: logging.error(f"[ARENA] timer error: {e}")
-
-async def arena_trigger_spin():
-    async with arena_room["lock"]:
-        if arena_room["state"] != "WAITING": return
-        players = dict(arena_room["players"])
-        if len(players) < 2:
-            await arena_stop_timer(); await arena_broadcast(arena_room_state_payload()); return
-        arena_room["state"] = "SPINNING"
-        total = sum(p["bet"] for p in players.values())
-        r = random.random() * total; acc = 0.0; winner_id = None
-        for uid, p in players.items():
-            acc += p["bet"]
-            if r <= acc: winner_id = uid; break
-        if winner_id is None: winner_id = list(players.keys())[-1]
-        winner = players[winner_id]
-        net_win = round(total * 0.95, 2)
-        try: await update_balance(winner_id, net_win, is_demo=False)
-        except Exception as e: logging.error(f"[ARENA] payout error: {e}")
-        current_x = 0.0; sx_start = 0.0; sx_end = 0.0
-        for uid, p in players.items():
-            w = 340.0 * (p["bet"] / total)
-            if uid == winner_id: sx_start = current_x; sx_end = current_x + w; break
-            current_x += w
-        stop_x = round(random.uniform(sx_start + 2, max(sx_start + 3, sx_end - 2)), 2)
-        await arena_broadcast({"type": "SPIN_START", "stopX": stop_x, "winnerId": winner_id, "winnerName": winner["name"], "netWin": net_win, "totalBank": round(total, 2)})
-        for ws, info in list(arena_connections.items()):
-            try:
-                bal = await get_user(info["user_id"])
-                await ws.send_str(json.dumps({"type": "BALANCE_UPDATE", "new_balance": bal["balance"]}))
-            except Exception: pass
-        await asyncio.sleep(7)
-        arena_room["state"] = "WAITING"; arena_room["players"] = {}; arena_room["timer"] = 15
-        await arena_broadcast({"type": "RESET_ROOM"})
-        await arena_broadcast(arena_room_state_payload())
-
-async def arena_ws_handler(request):
-    ws = web.WebSocketResponse(heartbeat=30)
-    await ws.prepare(request)
-    logging.info("[ARENA] WS connected")
-    try:
-        async for msg in ws:
-            if msg.type != aiohttp.WSMsgType.TEXT: continue
-            try: data = json.loads(msg.data)
-            except Exception: continue
-            mtype = data.get("type")
-            if mtype == "AUTH":
-                init_data = data.get("initData", "")
-                user = validate_telegram_data(init_data)
-                if not user or "id" not in user:
-                    await ws.send_str(json.dumps({"type": "ERROR", "message": "Авторизация не удалась"}))
-                    await ws.close(); return ws
-                arena_connections[ws] = {"user_id": int(user["id"]), "name": user.get("first_name") or user.get("username") or "Игрок"}
-                await ws.send_str(json.dumps({"type": "AUTH_OK"}))
-                await ws.send_str(json.dumps(arena_room_state_payload()))
-                if arena_room["timer_task"] and not arena_room["timer_task"].done():
-                    await ws.send_str(json.dumps({"type": "TIMER_UPDATE", "timer": arena_room["timer"]}))
-                continue
-            if ws not in arena_connections:
-                await ws.send_str(json.dumps({"type": "ERROR", "message": "Сначала авторизуйтесь"})); continue
-            info = arena_connections[ws]; user_id = info["user_id"]
-            if mtype == "JOIN_ARENA":
-                async with arena_room["lock"]:
-                    if arena_room["state"] != "WAITING":
-                        await ws.send_str(json.dumps({"type": "ERROR", "message": "Раунд уже идёт"})); continue
-                    if user_id in arena_room["players"]:
-                        await ws.send_str(json.dumps({"type": "ERROR", "message": "Вы уже в игре"})); continue
-                    try: bet = float(data.get("bet", 0))
-                    except Exception: bet = 0
-                    if bet < 0.25:
-                        await ws.send_str(json.dumps({"type": "ERROR", "message": "Минимальная ставка 0.25 GRAM"})); continue
-                    bal = await get_user(user_id)
-                    if bal["balance"] < bet:
-                        await ws.send_str(json.dumps({"type": "ERROR", "message": "Недостаточно GRAM"})); continue
-                    new_bal = await update_balance(user_id, -bet, is_demo=False)
-                    used_colors = {p["color"] for p in arena_room["players"].values()}
-                    arena_room["players"][user_id] = {"name": info["name"], "color": arena_pick_color(used_colors), "bet": round(bet, 2)}
-                    await ws.send_str(json.dumps({"type": "BALANCE_UPDATE", "new_balance": new_bal}))
-                    await arena_broadcast(arena_room_state_payload())
-                    if len(arena_room["players"]) >= 2 and (not arena_room["timer_task"] or arena_room["timer_task"].done()):
-                        arena_room["timer_task"] = asyncio.create_task(arena_timer_loop())
-                continue
-    except Exception as e:
-        logging.error(f"[ARENA] ws error: {e}")
-    finally:
-        info = arena_connections.pop(ws, None)
-        if info:
-            user_id = info["user_id"]
-            async with arena_room["lock"]:
-                if user_id in arena_room["players"] and arena_room["state"] == "WAITING":
-                    p = arena_room["players"].pop(user_id)
-                    try: await update_balance(user_id, p["bet"], is_demo=False)
-                    except Exception as e: logging.error(f"[ARENA] refund error: {e}")
-                    if len(arena_room["players"]) < 2: await arena_stop_timer()
-                    await arena_broadcast(arena_room_state_payload())
-        logging.info("[ARENA] WS closed")
-    return ws
 
 # --- БОТ ХЭНДЛЕРЫ ---
 @dp.message(Command("start"))
@@ -806,7 +759,6 @@ async def main():
     import aiohttp_cors
     cors = aiohttp_cors.setup(app, defaults={"*": aiohttp_cors.ResourceOptions(allow_credentials=True, expose_headers="*", allow_headers="*")})
     for route in list(app.router.routes()): cors.add(route)
-    app.router.add_get('/api/arena/ws', arena_ws_handler)
 
     runner = web.AppRunner(app)
     await runner.setup()

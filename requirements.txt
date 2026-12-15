@@ -3,3 +3,4 @@ aiohttp==3.9.3
 aiosqlite==0.20.0
 aiohttp-cors==0.7.0
 asyncpg
+pytoniq-core
