@@ -296,12 +296,6 @@ async def api_get_balance(request):
 
 # ===== БЕЗОПАСНЫЙ ДЕПОЗИТ =====
 def _get_root_cell(res):
-    """
-    Возвращает корневой Cell из результата Cell.from_boc.
-    В новых версиях pytoniq-core from_boc возвращает (cells, roots),
-    где roots — список корневых Cell (обычно один).
-    В старых — просто Cell.
-    """
     try:
         from pytoniq_core import Cell as _Cell
     except Exception:
@@ -322,6 +316,51 @@ def _get_root_cell(res):
                 return item
     return None
 
+def _parse_msg_address_int(s):
+    """Читает MsgAddressInt из slice, возвращает (raw_str, ok)."""
+    tag = s.load_uint(2)
+    if tag == 2:  # addr_std
+        anycast = s.load_uint(1)
+        if anycast:
+            s.load_uint(8)
+        wc = s.load_int(8)
+        addr_bytes = s.load_bytes(32)
+        return f"{wc}:{addr_bytes.hex()}", True
+    elif tag == 3:  # addr_var
+        anycast = s.load_uint(1)
+        if anycast:
+            s.load_uint(8)
+        length = s.load_uint(9)
+        wc = s.load_int(32)
+        addr_bytes = s.load_bytes(length // 8)
+        return f"{wc}:{addr_bytes.hex()}", True
+    return "", False
+
+def _parse_internal_from_body(body_cell):
+    """Парсит internal-сообщение из body. Возвращает (to_raw, from_raw, value_nano) или None."""
+    try:
+        bs = body_cell.begin_parse()
+        # int_msg_info$0
+        tag = bs.load_uint(1)
+        if tag != 0:
+            return None
+        # ihr_disabled (1), bounce (1), bounced (1)
+        bs.load_uint(3)
+        # src
+        from_raw, ok = _parse_msg_address_int(bs)
+        if not ok:
+            return None
+        # dest
+        to_raw, ok = _parse_msg_address_int(bs)
+        if not ok:
+            return None
+        # value: Grams
+        value_nano = bs.load_coins()
+        return to_raw, from_raw, value_nano
+    except Exception as e:
+        logging.error(f"[DEPOSIT] _parse_internal_from_body error: {e}")
+        return None
+
 def parse_boc(boc_b64: str):
     if not _HAS_PYTONIQ:
         logging.error("[DEPOSIT] pytoniq-core не установлен")
@@ -338,49 +377,77 @@ def parse_boc(boc_b64: str):
         tx_hash = base64.b64encode(root.hash).decode()
         s = root.begin_parse()
 
+        # info: ext_in_msg_info$10 (2 бита)
         info_tag = s.load_uint(2)
         if info_tag != 2:
             logging.warning(f"[DEPOSIT] BOC не external-in (info_tag={info_tag})")
             return None
 
+        # src: MsgAddressExt (2 бита)
         src_tag = s.load_uint(2)
-        if src_tag == 0:
-            from_raw = ""
-        elif src_tag == 1:
+        if src_tag == 1:
             length = s.load_uint(9)
             s.load_bytes((length + 7) // 8)
-            from_raw = ""
-        else:
-            from_raw = ""
 
-        dest_tag = s.load_uint(2)
-        if dest_tag == 2:
-            anycast = s.load_uint(1)
-            if anycast:
-                s.load_uint(8)
-            wc = s.load_int(8)
-            addr_bytes = s.load_bytes(32)
-            to_raw = f"{wc}:{addr_bytes.hex()}"
-        elif dest_tag == 3:
-            anycast = s.load_uint(1)
-            if anycast:
-                s.load_uint(8)
-            length = s.load_uint(9)
-            wc = s.load_int(32)
-            addr_bytes = s.load_bytes(length // 8)
-            to_raw = f"{wc}:{addr_bytes.hex()}"
-        else:
-            logging.warning(f"[DEPOSIT] BOC: неподдерживаемый dest tag={dest_tag}")
+        # dest: MsgAddressInt (2 бита)
+        ext_dest, ok = _parse_msg_address_int(s)
+        if not ok:
+            logging.warning("[DEPOSIT] BOC: не удалось прочитать ext dest")
             return None
 
+        # import_fee
         _import_fee = s.load_coins()
-        value_nano = s.load_coins()
+        # value внешнего (обычно 0)
+        _ext_value = s.load_coins()
 
+        # created_lt (64), created_at (32)
+        try:
+            s.load_uint(64)
+            s.load_uint(32)
+        except Exception:
+            pass
+
+        # state_init? (maybe bit)
+        try:
+            has_state_init = s.load_uint(1)
+            if has_state_init:
+                s.load_ref()
+        except Exception:
+            pass
+
+        # body: maybe bit + ref
+        body_cell = None
+        try:
+            has_body = s.load_uint(1)
+            if has_body:
+                body_cell = s.load_ref()
+        except Exception:
+            pass
+
+        if body_cell is None:
+            logging.warning("[DEPOSIT] BOC: body_cell не найден")
+            return None
+
+        # Пробуем достать internal-сообщение из body
+        internal = _parse_internal_from_body(body_cell)
+        if internal:
+            to_raw, from_raw, value_nano = internal
+            logging.info(f"[DEPOSIT] internal from body: to={to_raw} value={value_nano} from={from_raw}")
+            return {
+                "hash": tx_hash,
+                "to_raw": to_raw,
+                "from_raw": from_raw,
+                "value_nano": value_nano,
+            }
+
+        # Fallback: body — это не internal, а что-то другое
+        # Тогда возвращаем external dest как to (для диагностики)
+        logging.warning(f"[DEPOSIT] body не internal, fallback ext_dest={ext_dest}")
         return {
             "hash": tx_hash,
-            "to_raw": to_raw,
-            "from_raw": from_raw,
-            "value_nano": value_nano,
+            "to_raw": ext_dest,
+            "from_raw": "",
+            "value_nano": _ext_value,
         }
     except Exception as e:
         logging.error(f"[DEPOSIT] parse BOC error: {e}")
@@ -398,7 +465,7 @@ async def verify_tx_via_tonapi(tx_hash_b64: str):
         async with aiohttp.ClientSession() as session:
             async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
-                    logging.info(f"[DEPOSIT] TonAPI msg tx {resp.status} (может ещё не в блоке)")
+                    logging.info(f"[DEPOSIT] TonAPI msg tx {resp.status}")
                     return None
                 return await resp.json()
     except Exception as e:
