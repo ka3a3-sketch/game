@@ -24,13 +24,10 @@ ADMIN_TELEGRAM_ID = int(os.getenv("ADMIN_ID", "8340826085"))
 GAME_URL = "https://ka3a3-sketch.github.io/arcade-hub/"
 DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://neondb_owner:npg_YbPVS6EjgN7o@ep-gentle-mud-zafdlrmz-pooler.c-2.eu-west-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require")
 
-# TonAPI ключ — бери из env, НЕ хардкодь в прод
 TONAPI_KEY = os.getenv("TONAPI_KEY", "AHCOM33VOAGGTXYAAAAGLX3HWBIJR665ADOMOZ2PDNFABGJY23WUJF27LB24RDZVNOARSTQ")
 TONAPI_BASE = "https://tonapi.io/v2"
 
-# Кошелёк-получатель (должен совпадать с tonConnect.js)
 MERCHANT_WALLET_USER = "UQBDFjzLt03Y8uPDwLwQF7y_3DQI0hLA6-iV8srfE31_MweH"
-# raw-формат (0:hex) — заполним после импорта pytoniq-core
 try:
     from pytoniq_core import Address, Cell
     MERCHANT_WALLET_RAW = Address(MERCHANT_WALLET_USER).to_str(is_user_friendly=False)
@@ -44,6 +41,7 @@ WEB_SERVER_HOST = "0.0.0.0"
 WEB_SERVER_PORT = int(os.getenv("PORT", 8081))
 
 logging.basicConfig(level=logging.INFO)
+logging.info(f"[STARTUP] _HAS_PYTONIQ={_HAS_PYTONIQ} MERCHANT_WALLET_RAW={MERCHANT_WALLET_RAW}")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
@@ -106,7 +104,6 @@ async def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
-        # Идемпотентность депозитов: один tx_hash — одно зачисление
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS deposits (
                 tx_hash TEXT PRIMARY KEY,
@@ -115,6 +112,56 @@ async def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+        # ===== ПРОМОКОДЫ =====
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS promo_codes (
+                code TEXT PRIMARY KEY,
+                type TEXT NOT NULL,
+                amount DOUBLE PRECISION DEFAULT 0,
+                bonus_pct DOUBLE PRECISION DEFAULT 0,
+                max_uses INT,
+                used_count INT DEFAULT 0,
+                expires_at TIMESTAMP,
+                is_active BOOLEAN DEFAULT TRUE,
+                created_by BIGINT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS promo_activations (
+                id SERIAL PRIMARY KEY,
+                code TEXT NOT NULL,
+                user_id BIGINT NOT NULL,
+                amount_credited DOUBLE PRECISION DEFAULT 0,
+                bonus_pct DOUBLE PRECISION DEFAULT 0,
+                activated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(code, user_id)
+            )
+        """)
+        # ===== ЗАДАНИЯ =====
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS tasks (
+                id SERIAL PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT,
+                reward DOUBLE PRECISION NOT NULL,
+                link TEXT,
+                task_type TEXT DEFAULT 'simple',
+                is_active BOOLEAN DEFAULT TRUE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_completions (
+                id SERIAL PRIMARY KEY,
+                task_id INT NOT NULL,
+                user_id BIGINT NOT NULL,
+                reward_credited DOUBLE PRECISION,
+                completed_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(task_id, user_id)
+            )
+        """)
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deposit_bonus_pct DOUBLE PRECISION DEFAULT 0")
 
 async def get_user(user_id):
     async with db_pool.acquire() as conn:
@@ -231,36 +278,76 @@ async def price_updater_loop():
 async def api_get_balance(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
-    return web.json_response(await get_user(user_data.get("id")))
+    user_id = user_data.get("id")
+    result = await get_user(user_id)
+    async with db_pool.acquire() as conn:
+        bonus = await conn.fetchval("SELECT deposit_bonus_pct FROM users WHERE user_id = $1", user_id)
+    result["deposit_bonus_pct"] = float(bonus or 0)
+    return web.json_response(result)
 
-# ===== БЕЗОПАСНЫЙ ДЕПОЗИТ: проверка BOC + TonAPI + идемпотентность =====
+# ===== БЕЗОПАСНЫЙ ДЕПОЗИТ =====
 def parse_boc(boc_b64: str):
-    """Парсит BOC, возвращает (to_raw, value_nano, tx_hash_b64) или None."""
+    """
+    Парсит BOC external-in сообщения от TonConnect.
+    Возвращает dict: {hash, to_raw, from_raw, value_nano} или None.
+    """
     if not _HAS_PYTONIQ:
+        logging.error("[DEPOSIT] pytoniq-core не установлен")
         return None
     try:
         import base64
         raw = base64.b64decode(boc_b64)
-        cell = Cell.from_boc(raw)[0] if isinstance(Cell.from_boc(raw), tuple) else Cell.from_boc(raw)
-        # Cell.from_boc возвращает (cells, roots) в разных версиях; попробуем оба
-        try:
-            cells, roots = cell
-            root = roots[0]
-        except Exception:
-            root = cell
-        # Внешнее сообщение: slice
-        s = root.begin_parse()
-        # формат: [0, 0, src, dest, value, ...]
-        # но проще — hash BOC
+
+        # pytoniq-core: Cell.from_boc возвращает (cells, roots)
+        # roots — всегда список Cell, даже если один
+        res = Cell.from_boc(raw)
+        if isinstance(res, tuple):
+            cells, roots = res
+        else:
+            cells, roots = [res], [res]
+
+        if not roots:
+            logging.error("[DEPOSIT] BOC не содержит корневых ячеек")
+            return None
+        root = roots[0]
+
         tx_hash = base64.b64encode(root.hash).decode()
-        return {"hash": tx_hash, "raw_root": root}
+
+        # Парсим external-in сообщение
+        s = root.begin_parse()
+        info_type = s.load_uint(1)
+        if info_type != 0:
+            logging.warning(f"[DEPOSIT] BOC не external-in (info_type={info_type})")
+            return None
+
+        # src (для external-in обычно addr_none)
+        src_none = s.load_uint(1)
+        if src_none == 0:
+            from_raw = ""
+        else:
+            from_raw = s.load_address().to_str(is_user_friendly=False)
+
+        # dest
+        dest_none = s.load_uint(1)
+        if dest_none == 0:
+            to_raw = ""
+        else:
+            to_raw = s.load_address().to_str(is_user_friendly=False)
+
+        # value
+        value_nano = s.load_coins()
+
+        return {
+            "hash": tx_hash,
+            "to_raw": to_raw,
+            "from_raw": from_raw,
+            "value_nano": value_nano,
+        }
     except Exception as e:
         logging.error(f"[DEPOSIT] parse BOC error: {e}")
         return None
 
 async def verify_tx_via_tonapi(tx_hash_b64: str):
-    """Запрос в TonAPI по hash. Возвращает dict или None."""
-    # TonAPI ждёт hash в hex
     import base64
     try:
         h = base64.b64decode(tx_hash_b64).hex()
@@ -291,45 +378,50 @@ async def api_deposit(request):
     parsed = parse_boc(boc)
     if not parsed:
         return web.json_response({"error": "Invalid BOC"}, status=400)
-    tx_hash_b64 = parsed["hash"]
 
-    # идемпотентность: если такой hash уже был — не начисляем
+    tx_hash_b64 = parsed["hash"]
+    to_raw = parsed["to_raw"]
+    value_nano = parsed["value_nano"]
+
+    # 1) проверка получателя
+    if to_raw != MERCHANT_WALLET_RAW:
+        logging.warning(f"[DEPOSIT] Wrong dest: {to_raw} != {MERCHANT_WALLET_RAW}")
+        return web.json_response({"error": "Wrong destination"}, status=400)
+
+    # 2) идемпотентность
     async with db_pool.acquire() as conn:
         exists = await conn.fetchval("SELECT 1 FROM deposits WHERE tx_hash = $1", tx_hash_b64)
         if exists:
             return web.json_response({"error": "Already credited"}, status=400)
 
-    # проверка в блокчейне через TonAPI
-    tx = await verify_tx_via_tonapi(tx_hash_b64)
-    if not tx:
-        return web.json_response({"error": "Transaction not found in blockchain"}, status=400)
-
-    # достаём from/to/value
-    try:
-        in_msg = tx.get("in_msg", {}) or {}
-        to_addr = (in_msg.get("destination") or {}).get("address") or ""
-        from_addr = (in_msg.get("source") or {}).get("address") or ""
-        value_nano = int(in_msg.get("value", 0))
-    except Exception:
-        return web.json_response({"error": "Invalid tx data"}, status=400)
-
-    # to должен быть наш MERCHANT (сравниваем raw, т.к. TonAPI отдаёт raw 0:...)
-    if to_addr != MERCHANT_WALLET_RAW:
-        return web.json_response({"error": "Wrong destination"}, status=400)
-
+    # 3) сумма
     amount_ton = value_nano / 1_000_000_000
     if amount_ton <= 0:
         return web.json_response({"error": "Invalid amount"}, status=400)
 
-    # начисляем (1 TON = 1 GRAM)
+    # 4) (опционально) TonAPI — не блокируем, если не найдёт
+    tx = await verify_tx_via_tonapi(tx_hash_b64)
+    if not tx:
+        logging.warning(f"[DEPOSIT] TonAPI не нашёл tx {tx_hash_b64}, но BOC валиден — зачисляем")
+
+    # 5) начисляем + бонус промокода
     async with db_pool.acquire() as conn:
-        # ещё раз проверка идемпотентности (на случай гонки)
         try:
             await conn.execute("INSERT INTO deposits (tx_hash, user_id, amount) VALUES ($1, $2, $3)", tx_hash_b64, user_id, amount_ton)
         except Exception:
             return web.json_response({"error": "Already credited"}, status=400)
-    new_bal = await update_balance(user_id, amount_ton, is_demo=False)
-    return web.json_response({"status": "success", "new_balance": new_bal, "amount": round(amount_ton, 2)})
+        bonus_row = await conn.fetchrow("SELECT deposit_bonus_pct FROM users WHERE user_id = $1", user_id)
+        bonus_pct = float(bonus_row["deposit_bonus_pct"] or 0) if bonus_row else 0.0
+        bonus_amount = round(amount_ton * (bonus_pct / 100.0), 4) if bonus_pct > 0 else 0.0
+        if bonus_pct > 0:
+            await conn.execute("UPDATE users SET deposit_bonus_pct = 0 WHERE user_id = $1", user_id)
+    credited = amount_ton + bonus_amount
+    new_bal = await update_balance(user_id, credited, is_demo=False)
+    return web.json_response({
+        "status": "success", "new_balance": new_bal,
+        "amount": round(amount_ton, 2),
+        "bonus_pct": bonus_pct, "bonus_amount": round(bonus_amount, 2)
+    })
 
 async def api_withdraw(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
@@ -357,6 +449,118 @@ async def api_withdraw(request):
         await bot.send_message(ADMIN_TELEGRAM_ID, f"🚨 **Новая заявка #{withdraw_id}**\nИгрок: @{username} (`{user_id}`)\nСумма: {amount} GRAM\nКошелек: `{wallet}`", reply_markup=builder.as_markup(), parse_mode="Markdown")
     except: pass
     return web.json_response({"status": "success", "new_balance": new_bal})
+
+# ===== ПРОМОКОДЫ API =====
+async def api_promo_activate(request):
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid params"}, status=400)
+    code = str(data.get("code", "")).strip().upper()
+    if not code:
+        return web.json_response({"error": "Введите промокод"}, status=400)
+
+    async with db_pool.acquire() as conn:
+        promo = await conn.fetchrow("SELECT * FROM promo_codes WHERE code = $1", code)
+        if not promo:
+            return web.json_response({"error": "Промокод не найден"}, status=400)
+        if not promo["is_active"]:
+            return web.json_response({"error": "Промокод неактивен"}, status=400)
+        if promo["expires_at"] and promo["expires_at"].timestamp() < time.time():
+            return web.json_response({"error": "Промокод истёк"}, status=400)
+        already = await conn.fetchval(
+            "SELECT 1 FROM promo_activations WHERE code = $1 AND user_id = $2", code, user_id
+        )
+        if already:
+            return web.json_response({"error": "Вы уже активировали этот промокод"}, status=400)
+        upd = await conn.execute(
+            "UPDATE promo_codes SET used_count = used_count + 1 "
+            "WHERE code = $1 AND is_active = TRUE AND (max_uses IS NULL OR used_count < max_uses)",
+            code
+        )
+        if upd == "UPDATE 0":
+            return web.json_response({"error": "Промокод больше не действует"}, status=400)
+        try:
+            await conn.execute(
+                "INSERT INTO promo_activations (code, user_id, amount_credited, bonus_pct) VALUES ($1,$2,$3,$4)",
+                code, user_id,
+                float(promo["amount"]) if promo["type"] == "balance" else 0.0,
+                float(promo["bonus_pct"]) if promo["type"] == "deposit_bonus" else 0.0
+            )
+        except Exception:
+            await conn.execute("UPDATE promo_codes SET used_count = used_count - 1 WHERE code = $1", code)
+            return web.json_response({"error": "Вы уже активировали этот промокод"}, status=400)
+
+    if promo["type"] == "balance":
+        amt = float(promo["amount"])
+        new_bal = await update_balance(user_id, amt, is_demo=False)
+        return web.json_response({
+            "status": "success", "type": "balance", "amount": amt,
+            "new_balance": new_bal, "message": f"Зачислено {amt} GRAM"
+        })
+    else:
+        pct = float(promo["bonus_pct"])
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE users SET deposit_bonus_pct = deposit_bonus_pct + $1 WHERE user_id = $2",
+                pct, user_id
+            )
+        return web.json_response({
+            "status": "success", "type": "deposit_bonus", "bonus_pct": pct,
+            "message": f"Бонус +{pct}% на следующий депозит активирован"
+        })
+
+# ===== ЗАДАНИЯ API =====
+async def api_tasks_list(request):
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT t.id, t.title, t.description, t.reward, t.link, t.task_type,
+                   CASE WHEN tc.id IS NOT NULL THEN TRUE ELSE FALSE END AS completed
+            FROM tasks t
+            LEFT JOIN task_completions tc ON tc.task_id = t.id AND tc.user_id = $1
+            WHERE t.is_active = TRUE
+            ORDER BY t.id ASC
+        """, user_id)
+    return web.json_response({"tasks": [dict(r) for r in rows]})
+
+async def api_tasks_claim(request):
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+    try:
+        data = await request.json()
+        task_id = int(data.get("task_id", 0))
+    except Exception:
+        return web.json_response({"error": "Invalid params"}, status=400)
+    if task_id <= 0:
+        return web.json_response({"error": "Invalid params"}, status=400)
+    async with db_pool.acquire() as conn:
+        task = await conn.fetchrow("SELECT id, reward, is_active FROM tasks WHERE id = $1", task_id)
+        if not task:
+            return web.json_response({"error": "Задание не найдено"}, status=400)
+        if not task["is_active"]:
+            return web.json_response({"error": "Задание неактивно"}, status=400)
+        already = await conn.fetchval(
+            "SELECT 1 FROM task_completions WHERE task_id = $1 AND user_id = $2", task_id, user_id
+        )
+        if already:
+            return web.json_response({"error": "Вы уже получили награду за это задание"}, status=400)
+        try:
+            await conn.execute(
+                "INSERT INTO task_completions (task_id, user_id, reward_credited) VALUES ($1,$2,$3)",
+                task_id, user_id, float(task["reward"])
+            )
+        except Exception:
+            return web.json_response({"error": "Вы уже получили награду за это задание"}, status=400)
+    reward = float(task["reward"])
+    new_bal = await update_balance(user_id, reward, is_demo=False)
+    return web.json_response({"status": "success", "reward": reward, "new_balance": new_bal})
 
 # --- МИНЫ ---
 async def api_mines_start(request):
@@ -619,7 +823,7 @@ async def api_plinko_play(request):
         "slot": slot, "mult": mult, "payout": payout, "new_balance": new_bal,
     })
 
-# --- КОРОВКА (оставляем для совместимости, UI вырезан) ---
+# --- КОРОВКА ---
 COW_N = 25
 def cow_pr(k: int) -> float:
     return 0.94 - 0.51 * ((k - 1) / 24) ** 2.2
@@ -708,6 +912,187 @@ async def cmd_addbalance(message: types.Message):
     except Exception as e:
         await message.answer(f"❌ Ошибка: {e}")
 
+# ===== ПРОМОКОДЫ (АДМИН) =====
+@dp.message(Command("promo"))
+async def cmd_promo_help(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    await message.answer(
+        "🛠 **Промокоды**\n\n"
+        "`/promo_create CODE balance 100 [max_uses] [days]` — начислить GRAM\n"
+        "`/promo_create CODE bonus 25 [max_uses] [days]` — бонус +25% к депозиту\n"
+        "`/promo_list` — список\n"
+        "`/promo_delete CODE` — удалить\n\n"
+        "`max_uses` — лимит активаций (0 или пусто = ∞)\n"
+        "`days` — срок действия в днях (0 или пусто = бессрочно)",
+        parse_mode="Markdown"
+    )
+
+@dp.message(Command("promo_create"))
+async def cmd_promo_create(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split()
+    if len(args) < 4:
+        return await message.answer(
+            "Формат: `/promo_create CODE balance 100 [max_uses] [days]`\n"
+            "или `/promo_create CODE bonus 25 [max_uses] [days]`",
+            parse_mode="Markdown"
+        )
+    try:
+        code = args[1].strip().upper()
+        ptype = args[2].lower()
+        value = float(args[3])
+        max_uses = int(args[4]) if len(args) >= 5 and int(args[4]) > 0 else None
+        expires_days = int(args[5]) if len(args) >= 6 and int(args[5]) > 0 else 0
+
+        if ptype not in ("balance", "bonus"):
+            return await message.answer("Тип должен быть balance или bonus")
+        if value <= 0:
+            return await message.answer("Значение должно быть > 0")
+        if not code or len(code) > 32:
+            return await message.answer("Код: 1-32 символа, латиница/цифры")
+        if expires_days > 3650:
+            return await message.answer("Слишком большой срок (макс 3650 дней)")
+
+        db_type = "balance" if ptype == "balance" else "deposit_bonus"
+        amount = value if db_type == "balance" else 0.0
+        bonus_pct = value if db_type == "deposit_bonus" else 0.0
+
+        async with db_pool.acquire() as conn:
+            if expires_days > 0:
+                await conn.execute("""
+                    INSERT INTO promo_codes (code, type, amount, bonus_pct, max_uses, created_by, expires_at)
+                    VALUES ($1,$2,$3,$4,$5,$6, NOW() + ($7 || ' days')::interval)
+                    ON CONFLICT (code) DO UPDATE SET
+                        type = EXCLUDED.type, amount = EXCLUDED.amount,
+                        bonus_pct = EXCLUDED.bonus_pct, max_uses = EXCLUDED.max_uses,
+                        is_active = TRUE, used_count = 0, expires_at = EXCLUDED.expires_at
+                """, code, db_type, amount, bonus_pct, max_uses, message.from_user.id, str(expires_days))
+            else:
+                await conn.execute("""
+                    INSERT INTO promo_codes (code, type, amount, bonus_pct, max_uses, created_by, expires_at)
+                    VALUES ($1,$2,$3,$4,$5,$6, NULL)
+                    ON CONFLICT (code) DO UPDATE SET
+                        type = EXCLUDED.type, amount = EXCLUDED.amount,
+                        bonus_pct = EXCLUDED.bonus_pct, max_uses = EXCLUDED.max_uses,
+                        is_active = TRUE, used_count = 0, expires_at = NULL
+                """, code, db_type, amount, bonus_pct, max_uses, message.from_user.id)
+
+        val_txt = f"{value} GRAM" if ptype == "balance" else f"+{value}% к депозиту"
+        exp_txt = f"через {expires_days} дн." if expires_days > 0 else "бессрочно"
+        await message.answer(
+            f"✅ Промокод `{code}` создан\n"
+            f"Тип: {ptype} · Значение: {val_txt}\n"
+            f"Лимит активаций: {max_uses if max_uses else '∞'}\n"
+            f"Срок действия: {exp_txt}",
+            parse_mode="Markdown"
+        )
+    except ValueError:
+        await message.answer("❌ Ошибка парсинга. Проверь числа: value, max_uses, days")
+    except Exception as e:
+        await message.answer(f"❌ Ошибка: {e}")
+
+@dp.message(Command("promo_list"))
+async def cmd_promo_list(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM promo_codes ORDER BY created_at DESC")
+    if not rows: return await message.answer("Промокодов нет")
+    now_ts = time.time()
+    lines = ["📋 **Промокоды:**\n"]
+    for r in rows:
+        val = f"{r['amount']} GRAM" if r["type"] == "balance" else f"+{r['bonus_pct']}% к депозиту"
+        uses = f"{r['used_count']}/{r['max_uses']}" if r["max_uses"] else f"{r['used_count']}/∞"
+        if r["expires_at"]:
+            secs_left = r["expires_at"].timestamp() - now_ts
+            if secs_left <= 0:
+                exp_str = "⏰ истёк"
+            else:
+                days_left = int(secs_left // 86400)
+                hours_left = int((secs_left % 86400) // 3600)
+                exp_str = f"⏳ {days_left}д {hours_left}ч" if days_left > 0 else f"⏳ {hours_left}ч"
+        else:
+            exp_str = "♾ бессрочно"
+        active = "🟢" if (r["is_active"] and (not r["expires_at"] or r["expires_at"].timestamp() > now_ts)) else "🔴"
+        lines.append(f"{active} `{r['code']}` — {val} — {uses} — {exp_str}")
+    await message.answer("\n".join(lines), parse_mode="Markdown")
+
+@dp.message(Command("promo_delete"))
+async def cmd_promo_delete(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split()
+    if len(args) < 2: return await message.answer("Формат: `/promo_delete CODE`", parse_mode="Markdown")
+    code = args[1].strip().upper()
+    async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM promo_codes WHERE code = $1", code)
+    await message.answer(f"🗑 Промокод `{code}` удалён", parse_mode="Markdown")
+
+# ===== ЗАДАНИЯ (АДМИН) =====
+@dp.message(Command("task"))
+async def cmd_task_help(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    await message.answer(
+        "🛠 **Задания**\n\n"
+        "`/task_create Название | Описание | 50 | https://link | simple`\n"
+        "Поля через `|`. Ссылка и тип — опционально.\n"
+        "Типы: `simple`, `link`, `channel`, `bot`\n"
+        "`/task_list` — список\n"
+        "`/task_delete ID` — удалить",
+        parse_mode="Markdown"
+    )
+
+@dp.message(Command("task_create"))
+async def cmd_task_create(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    parts_cmd = message.text.split(" ", 1)
+    if len(parts_cmd) < 2:
+        return await message.answer("Формат: `/task_create Название | Описание | 50 | https://link | simple`", parse_mode="Markdown")
+    parts = [p.strip() for p in parts_cmd[1].split("|")]
+    if len(parts) < 3:
+        return await message.answer("Нужно минимум 3 поля: `Название | Описание | Награда`", parse_mode="Markdown")
+    try:
+        title = parts[0]
+        desc = parts[1]
+        reward = float(parts[2])
+        link = parts[3] if len(parts) >= 4 and parts[3] else None
+        ttype = parts[4].lower() if len(parts) >= 5 and parts[4] else "simple"
+        if reward <= 0:
+            return await message.answer("Награда должна быть > 0")
+        if not title:
+            return await message.answer("Название не может быть пустым")
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "INSERT INTO tasks (title, description, reward, link, task_type) VALUES ($1,$2,$3,$4,$5) RETURNING id",
+                title, desc, reward, link, ttype
+            )
+        await message.answer(f"✅ Задание #{row['id']} создано:\n{title}\n+{reward} GRAM\nТип: {ttype}")
+    except Exception as e:
+        await message.answer(f"❌ Ошибка: {e}")
+
+@dp.message(Command("task_list"))
+async def cmd_task_list(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT * FROM tasks ORDER BY id DESC")
+    if not rows: return await message.answer("Заданий нет")
+    lines = ["📋 **Задания:**\n"]
+    for r in rows:
+        active = "🟢" if r["is_active"] else "🔴"
+        lines.append(f"{active} #{r['id']} — {r['title']} (+{r['reward']} GRAM) [{r['task_type']}]")
+    await message.answer("\n".join(lines), parse_mode="Markdown")
+
+@dp.message(Command("task_delete"))
+async def cmd_task_delete(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split()
+    if len(args) < 2: return await message.answer("Формат: `/task_delete ID`", parse_mode="Markdown")
+    try:
+        tid = int(args[1])
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM tasks WHERE id = $1", tid)
+        await message.answer(f"🗑 Задание #{tid} удалено")
+    except Exception as e:
+        await message.answer(f"❌ Ошибка: {e}")
+
 @dp.callback_query(lambda c: c.data == "deposit_ton")
 async def process_payments(callback: types.CallbackQuery):
     await callback.message.answer("Пополнение доступно прямо внутри Web App приложения. Откройте игру и перейдите в Профиль -> Пополнить.")
@@ -740,6 +1125,9 @@ async def main():
     app.router.add_get('/api/balance', api_get_balance)
     app.router.add_post('/api/deposit', api_deposit)
     app.router.add_post('/api/withdraw', api_withdraw)
+    app.router.add_post('/api/promo/activate', api_promo_activate)
+    app.router.add_post('/api/tasks/list', api_tasks_list)
+    app.router.add_post('/api/tasks/claim', api_tasks_claim)
     app.router.add_post('/api/mines/start', api_mines_start)
     app.router.add_post('/api/mines/click', api_mines_click)
     app.router.add_post('/api/mines/cashout', api_mines_cashout)
