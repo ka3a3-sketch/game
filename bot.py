@@ -330,33 +330,33 @@ def parse_boc(boc_b64: str):
         tx_hash = base64.b64encode(root.hash).decode()
         s = root.begin_parse()
 
-        # info: external_in_msg_info$10 / int_msg_info$0 / ext_out_msg_info$11
+        # info: ext_in_msg_info$10 (2 бита)
         info_tag = s.load_uint(2)
-        if info_tag != 2:
+        if info_tag != 2:  # 0b10 == 2
             logging.warning(f"[DEPOSIT] BOC не external-in (info_tag={info_tag})")
             return None
 
-        # src: MsgAddressExt (обычно addr_none$00)
+        # src: MsgAddressExt — 2 бита тега
         src_tag = s.load_uint(2)
-        if src_tag == 0:  # addr_none$00
+        if src_tag == 0:        # addr_none$00
             from_raw = ""
-        elif src_tag == 1:  # addr_extern$01
+        elif src_tag == 1:      # addr_extern$01
             length = s.load_uint(9)
             s.load_bytes((length + 7) // 8)
             from_raw = ""
         else:
             from_raw = ""
 
-        # dest: MsgAddressInt
+        # dest: MsgAddressInt — 2 бита тега
         dest_tag = s.load_uint(2)
-        if dest_tag == 2:  # addr_std$10
+        if dest_tag == 2:       # addr_std$10
             anycast = s.load_uint(1)
             if anycast:
                 s.load_uint(8)
             wc = s.load_int(8)
             addr_bytes = s.load_bytes(32)
             to_raw = f"{wc}:{addr_bytes.hex()}"
-        elif dest_tag == 3:  # addr_var$11
+        elif dest_tag == 3:     # addr_var$11
             anycast = s.load_uint(1)
             if anycast:
                 s.load_uint(8)
