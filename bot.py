@@ -161,6 +161,15 @@ async def init_db():
                 UNIQUE(task_id, user_id)
             )
         """)
+        await conn.execute("""
+            CREATE TABLE IF NOT EXISTS task_clicks (
+                id SERIAL PRIMARY KEY,
+                task_id INT NOT NULL,
+                user_id BIGINT NOT NULL,
+                clicked_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(task_id, user_id)
+            )
+        """)
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS deposit_bonus_pct DOUBLE PRECISION DEFAULT 0")
 
 async def get_user(user_id):
@@ -286,6 +295,21 @@ async def api_get_balance(request):
     return web.json_response(result)
 
 # ===== БЕЗОПАСНЫЙ ДЕПОЗИТ =====
+def _extract_root_cell(obj):
+    """Рекурсивно ищет Cell в ответе Cell.from_boc."""
+    try:
+        from pytoniq_core import Cell as _Cell
+    except Exception:
+        return None
+    if isinstance(obj, _Cell):
+        return obj
+    if isinstance(obj, (list, tuple)):
+        for item in obj:
+            found = _extract_root_cell(item)
+            if found is not None:
+                return found
+    return None
+
 def parse_boc(boc_b64: str):
     """
     Парсит BOC external-in сообщения от TonConnect.
@@ -297,44 +321,56 @@ def parse_boc(boc_b64: str):
     try:
         import base64
         raw = base64.b64decode(boc_b64)
-
-        # pytoniq-core: Cell.from_boc возвращает (cells, roots)
-        # roots — всегда список Cell, даже если один
         res = Cell.from_boc(raw)
-        if isinstance(res, tuple):
-            cells, roots = res
-        else:
-            cells, roots = [res], [res]
-
-        if not roots:
-            logging.error("[DEPOSIT] BOC не содержит корневых ячеек")
+        root = _extract_root_cell(res)
+        if root is None:
+            logging.error(f"[DEPOSIT] BOC: root Cell не найден (тип {type(res)})")
             return None
-        root = roots[0]
 
         tx_hash = base64.b64encode(root.hash).decode()
-
-        # Парсим external-in сообщение
         s = root.begin_parse()
-        info_type = s.load_uint(1)
-        if info_type != 0:
-            logging.warning(f"[DEPOSIT] BOC не external-in (info_type={info_type})")
+
+        # info: external_in_msg_info$10 / int_msg_info$0 / ext_out_msg_info$11
+        info_tag = s.load_uint(2)
+        if info_tag != 2:
+            logging.warning(f"[DEPOSIT] BOC не external-in (info_tag={info_tag})")
             return None
 
-        # src (для external-in обычно addr_none)
-        src_none = s.load_uint(1)
-        if src_none == 0:
+        # src: MsgAddressExt (обычно addr_none$00)
+        src_tag = s.load_uint(2)
+        if src_tag == 0:  # addr_none$00
+            from_raw = ""
+        elif src_tag == 1:  # addr_extern$01
+            length = s.load_uint(9)
+            s.load_bytes((length + 7) // 8)
             from_raw = ""
         else:
-            from_raw = s.load_address().to_str(is_user_friendly=False)
+            from_raw = ""
 
-        # dest
-        dest_none = s.load_uint(1)
-        if dest_none == 0:
-            to_raw = ""
+        # dest: MsgAddressInt
+        dest_tag = s.load_uint(2)
+        if dest_tag == 2:  # addr_std$10
+            anycast = s.load_uint(1)
+            if anycast:
+                s.load_uint(8)
+            wc = s.load_int(8)
+            addr_bytes = s.load_bytes(32)
+            to_raw = f"{wc}:{addr_bytes.hex()}"
+        elif dest_tag == 3:  # addr_var$11
+            anycast = s.load_uint(1)
+            if anycast:
+                s.load_uint(8)
+            length = s.load_uint(9)
+            wc = s.load_int(32)
+            addr_bytes = s.load_bytes(length // 8)
+            to_raw = f"{wc}:{addr_bytes.hex()}"
         else:
-            to_raw = s.load_address().to_str(is_user_friendly=False)
+            logging.warning(f"[DEPOSIT] BOC: неподдерживаемый dest tag={dest_tag}")
+            return None
 
-        # value
+        # import_fee: Grams
+        _import_fee = s.load_coins()
+        # value: Grams
         value_nano = s.load_coins()
 
         return {
@@ -348,18 +384,19 @@ def parse_boc(boc_b64: str):
         return None
 
 async def verify_tx_via_tonapi(tx_hash_b64: str):
+    """Ищет транзакцию по хешу СООБЩЕНИЯ (а не транзакции)."""
     import base64
     try:
         h = base64.b64decode(tx_hash_b64).hex()
     except Exception:
         h = tx_hash_b64
-    url = f"{TONAPI_BASE}/blockchain/transactions/{h}"
+    url = f"{TONAPI_BASE}/blockchain/messages/{h}/transaction"
     headers = {"Authorization": f"Bearer {TONAPI_KEY}"}
     try:
         async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=20)) as resp:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
                 if resp.status != 200:
-                    logging.warning(f"[DEPOSIT] TonAPI {resp.status}: {await resp.text()}")
+                    logging.info(f"[DEPOSIT] TonAPI msg tx {resp.status} (может ещё не в блоке)")
                     return None
                 return await resp.json()
     except Exception as e:
@@ -399,10 +436,15 @@ async def api_deposit(request):
     if amount_ton <= 0:
         return web.json_response({"error": "Invalid amount"}, status=400)
 
-    # 4) (опционально) TonAPI — не блокируем, если не найдёт
-    tx = await verify_tx_via_tonapi(tx_hash_b64)
+    # 4) best-effort проверка в TonAPI (не блокирует)
+    tx = None
+    for _attempt in range(3):
+        tx = await verify_tx_via_tonapi(tx_hash_b64)
+        if tx:
+            break
+        await asyncio.sleep(2)
     if not tx:
-        logging.warning(f"[DEPOSIT] TonAPI не нашёл tx {tx_hash_b64}, но BOC валиден — зачисляем")
+        logging.info(f"[DEPOSIT] TonAPI не нашёл tx за 6с, но BOC валиден — зачисляем {amount_ton} TON для {user_id}")
 
     # 5) начисляем + бонус промокода
     async with db_pool.acquire() as conn:
@@ -521,13 +563,56 @@ async def api_tasks_list(request):
     async with db_pool.acquire() as conn:
         rows = await conn.fetch("""
             SELECT t.id, t.title, t.description, t.reward, t.link, t.task_type,
-                   CASE WHEN tc.id IS NOT NULL THEN TRUE ELSE FALSE END AS completed
+                   CASE WHEN tc.id IS NOT NULL THEN TRUE ELSE FALSE END AS completed,
+                   tcl.clicked_at
             FROM tasks t
             LEFT JOIN task_completions tc ON tc.task_id = t.id AND tc.user_id = $1
+            LEFT JOIN task_clicks tcl ON tcl.task_id = t.id AND tcl.user_id = $1
             WHERE t.is_active = TRUE
             ORDER BY t.id ASC
         """, user_id)
-    return web.json_response({"tasks": [dict(r) for r in rows]})
+    now = time.time()
+    result = []
+    for r in rows:
+        task = dict(r)
+        clicked_at = task.pop("clicked_at", None)
+        if clicked_at is not None:
+            elapsed = now - clicked_at.timestamp()
+            task["clicked"] = True
+            task["can_claim"] = elapsed >= 5.0
+        else:
+            task["clicked"] = False
+            task["can_claim"] = (task["link"] is None or task["link"] == "")
+        result.append(task)
+    return web.json_response({"tasks": result})
+
+async def api_tasks_click(request):
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+    try:
+        data = await request.json()
+        task_id = int(data.get("task_id", 0))
+    except Exception:
+        return web.json_response({"error": "Invalid params"}, status=400)
+    if task_id <= 0:
+        return web.json_response({"error": "Invalid params"}, status=400)
+    async with db_pool.acquire() as conn:
+        task = await conn.fetchrow("SELECT id, link, is_active FROM tasks WHERE id = $1", task_id)
+        if not task:
+            return web.json_response({"error": "Задание не найдено"}, status=400)
+        if not task["is_active"]:
+            return web.json_response({"error": "Задание неактивно"}, status=400)
+        if not task["link"]:
+            return web.json_response({"error": "У задания нет ссылки"}, status=400)
+        try:
+            await conn.execute(
+                "INSERT INTO task_clicks (task_id, user_id) VALUES ($1, $2) ON CONFLICT (task_id, user_id) DO NOTHING",
+                task_id, user_id
+            )
+        except Exception:
+            pass
+    return web.json_response({"status": "ok"})
 
 async def api_tasks_claim(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
@@ -541,7 +626,7 @@ async def api_tasks_claim(request):
     if task_id <= 0:
         return web.json_response({"error": "Invalid params"}, status=400)
     async with db_pool.acquire() as conn:
-        task = await conn.fetchrow("SELECT id, reward, is_active FROM tasks WHERE id = $1", task_id)
+        task = await conn.fetchrow("SELECT id, reward, is_active, link FROM tasks WHERE id = $1", task_id)
         if not task:
             return web.json_response({"error": "Задание не найдено"}, status=400)
         if not task["is_active"]:
@@ -551,6 +636,16 @@ async def api_tasks_claim(request):
         )
         if already:
             return web.json_response({"error": "Вы уже получили награду за это задание"}, status=400)
+        if task["link"]:
+            click_row = await conn.fetchrow(
+                "SELECT clicked_at FROM task_clicks WHERE task_id = $1 AND user_id = $2",
+                task_id, user_id
+            )
+            if not click_row:
+                return web.json_response({"error": "Сначала перейдите по ссылке"}, status=400)
+            elapsed = time.time() - click_row["clicked_at"].timestamp()
+            if elapsed < 5.0:
+                return web.json_response({"error": "Подождите немного после перехода по ссылке"}, status=400)
         try:
             await conn.execute(
                 "INSERT INTO task_completions (task_id, user_id, reward_credited) VALUES ($1,$2,$3)",
@@ -1077,7 +1172,8 @@ async def cmd_task_list(message: types.Message):
     lines = ["📋 **Задания:**\n"]
     for r in rows:
         active = "🟢" if r["is_active"] else "🔴"
-        lines.append(f"{active} #{r['id']} — {r['title']} (+{r['reward']} GRAM) [{r['task_type']}]")
+        link_txt = f" · {r['link']}" if r["link"] else ""
+        lines.append(f"{active} #{r['id']} — {r['title']} (+{r['reward']} GRAM) [{r['task_type']}]{link_txt}")
     await message.answer("\n".join(lines), parse_mode="Markdown")
 
 @dp.message(Command("task_delete"))
@@ -1089,6 +1185,8 @@ async def cmd_task_delete(message: types.Message):
         tid = int(args[1])
         async with db_pool.acquire() as conn:
             await conn.execute("DELETE FROM tasks WHERE id = $1", tid)
+            await conn.execute("DELETE FROM task_clicks WHERE task_id = $1", tid)
+            await conn.execute("DELETE FROM task_completions WHERE task_id = $1", tid)
         await message.answer(f"🗑 Задание #{tid} удалено")
     except Exception as e:
         await message.answer(f"❌ Ошибка: {e}")
@@ -1127,6 +1225,7 @@ async def main():
     app.router.add_post('/api/withdraw', api_withdraw)
     app.router.add_post('/api/promo/activate', api_promo_activate)
     app.router.add_post('/api/tasks/list', api_tasks_list)
+    app.router.add_post('/api/tasks/click', api_tasks_click)
     app.router.add_post('/api/tasks/claim', api_tasks_claim)
     app.router.add_post('/api/mines/start', api_mines_start)
     app.router.add_post('/api/mines/click', api_mines_click)
