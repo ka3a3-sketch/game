@@ -295,26 +295,34 @@ async def api_get_balance(request):
     return web.json_response(result)
 
 # ===== БЕЗОПАСНЫЙ ДЕПОЗИТ =====
-def _extract_root_cell(obj):
-    """Рекурсивно ищет Cell в ответе Cell.from_boc."""
+def _get_root_cell(res):
+    """
+    Возвращает корневой Cell из результата Cell.from_boc.
+    В новых версиях pytoniq-core from_boc возвращает (cells, roots),
+    где roots — список корневых Cell (обычно один).
+    В старых — просто Cell.
+    """
     try:
         from pytoniq_core import Cell as _Cell
     except Exception:
         return None
-    if isinstance(obj, _Cell):
-        return obj
-    if isinstance(obj, (list, tuple)):
-        for item in obj:
-            found = _extract_root_cell(item)
-            if found is not None:
-                return found
+    if isinstance(res, _Cell):
+        return res
+    if isinstance(res, tuple) and len(res) == 2:
+        cells, roots = res
+        if isinstance(roots, (list, tuple)) and len(roots) > 0:
+            r = roots[0]
+            if isinstance(r, _Cell):
+                return r
+        if isinstance(roots, _Cell):
+            return roots
+    if isinstance(res, (list, tuple)):
+        for item in res:
+            if isinstance(item, _Cell):
+                return item
     return None
 
 def parse_boc(boc_b64: str):
-    """
-    Парсит BOC external-in сообщения от TonConnect.
-    Возвращает dict: {hash, to_raw, from_raw, value_nano} или None.
-    """
     if not _HAS_PYTONIQ:
         logging.error("[DEPOSIT] pytoniq-core не установлен")
         return None
@@ -322,7 +330,7 @@ def parse_boc(boc_b64: str):
         import base64
         raw = base64.b64decode(boc_b64)
         res = Cell.from_boc(raw)
-        root = _extract_root_cell(res)
+        root = _get_root_cell(res)
         if root is None:
             logging.error(f"[DEPOSIT] BOC: root Cell не найден (тип {type(res)})")
             return None
@@ -330,33 +338,30 @@ def parse_boc(boc_b64: str):
         tx_hash = base64.b64encode(root.hash).decode()
         s = root.begin_parse()
 
-        # info: ext_in_msg_info$10 (2 бита)
         info_tag = s.load_uint(2)
-        if info_tag != 2:  # 0b10 == 2
+        if info_tag != 2:
             logging.warning(f"[DEPOSIT] BOC не external-in (info_tag={info_tag})")
             return None
 
-        # src: MsgAddressExt — 2 бита тега
         src_tag = s.load_uint(2)
-        if src_tag == 0:        # addr_none$00
+        if src_tag == 0:
             from_raw = ""
-        elif src_tag == 1:      # addr_extern$01
+        elif src_tag == 1:
             length = s.load_uint(9)
             s.load_bytes((length + 7) // 8)
             from_raw = ""
         else:
             from_raw = ""
 
-        # dest: MsgAddressInt — 2 бита тега
         dest_tag = s.load_uint(2)
-        if dest_tag == 2:       # addr_std$10
+        if dest_tag == 2:
             anycast = s.load_uint(1)
             if anycast:
                 s.load_uint(8)
             wc = s.load_int(8)
             addr_bytes = s.load_bytes(32)
             to_raw = f"{wc}:{addr_bytes.hex()}"
-        elif dest_tag == 3:     # addr_var$11
+        elif dest_tag == 3:
             anycast = s.load_uint(1)
             if anycast:
                 s.load_uint(8)
@@ -368,9 +373,7 @@ def parse_boc(boc_b64: str):
             logging.warning(f"[DEPOSIT] BOC: неподдерживаемый dest tag={dest_tag}")
             return None
 
-        # import_fee: Grams
         _import_fee = s.load_coins()
-        # value: Grams
         value_nano = s.load_coins()
 
         return {
@@ -384,7 +387,6 @@ def parse_boc(boc_b64: str):
         return None
 
 async def verify_tx_via_tonapi(tx_hash_b64: str):
-    """Ищет транзакцию по хешу СООБЩЕНИЯ (а не транзакции)."""
     import base64
     try:
         h = base64.b64decode(tx_hash_b64).hex()
@@ -416,27 +418,25 @@ async def api_deposit(request):
     if not parsed:
         return web.json_response({"error": "Invalid BOC"}, status=400)
 
+    logging.info(f"[DEPOSIT] parsed: to={parsed.get('to_raw')} value={parsed.get('value_nano')} from={parsed.get('from_raw')}")
+
     tx_hash_b64 = parsed["hash"]
     to_raw = parsed["to_raw"]
     value_nano = parsed["value_nano"]
 
-    # 1) проверка получателя
     if to_raw != MERCHANT_WALLET_RAW:
         logging.warning(f"[DEPOSIT] Wrong dest: {to_raw} != {MERCHANT_WALLET_RAW}")
         return web.json_response({"error": "Wrong destination"}, status=400)
 
-    # 2) идемпотентность
     async with db_pool.acquire() as conn:
         exists = await conn.fetchval("SELECT 1 FROM deposits WHERE tx_hash = $1", tx_hash_b64)
         if exists:
             return web.json_response({"error": "Already credited"}, status=400)
 
-    # 3) сумма
     amount_ton = value_nano / 1_000_000_000
     if amount_ton <= 0:
         return web.json_response({"error": "Invalid amount"}, status=400)
 
-    # 4) best-effort проверка в TonAPI (не блокирует)
     tx = None
     for _attempt in range(3):
         tx = await verify_tx_via_tonapi(tx_hash_b64)
@@ -446,7 +446,6 @@ async def api_deposit(request):
     if not tx:
         logging.info(f"[DEPOSIT] TonAPI не нашёл tx за 6с, но BOC валиден — зачисляем {amount_ton} TON для {user_id}")
 
-    # 5) начисляем + бонус промокода
     async with db_pool.acquire() as conn:
         try:
             await conn.execute("INSERT INTO deposits (tx_hash, user_id, amount) VALUES ($1, $2, $3)", tx_hash_b64, user_id, amount_ton)
