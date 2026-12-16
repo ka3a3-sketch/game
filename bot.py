@@ -340,21 +340,16 @@ def _parse_internal_from_body(body_cell):
     """Парсит internal-сообщение из body. Возвращает (to_raw, from_raw, value_nano) или None."""
     try:
         bs = body_cell.begin_parse()
-        # int_msg_info$0
         tag = bs.load_uint(1)
         if tag != 0:
             return None
-        # ihr_disabled (1), bounce (1), bounced (1)
-        bs.load_uint(3)
-        # src
+        bs.load_uint(3)  # ihr_disabled, bounce, bounced
         from_raw, ok = _parse_msg_address_int(bs)
         if not ok:
             return None
-        # dest
         to_raw, ok = _parse_msg_address_int(bs)
         if not ok:
             return None
-        # value: Grams
         value_nano = bs.load_coins()
         return to_raw, from_raw, value_nano
     except Exception as e:
@@ -395,40 +390,40 @@ def parse_boc(boc_b64: str):
             logging.warning("[DEPOSIT] BOC: не удалось прочитать ext dest")
             return None
 
-        # import_fee
+        # import_fee: Grams
         _import_fee = s.load_coins()
-        # value внешнего (обычно 0)
-        _ext_value = s.load_coins()
+        # value: Grams (в relaxed-версии есть)
+        ext_value = s.load_coins()
 
-        # created_lt (64), created_at (32)
-        try:
-            s.load_uint(64)
-            s.load_uint(32)
-        except Exception:
-            pass
-
-        # state_init? (maybe bit)
-        try:
-            has_state_init = s.load_uint(1)
-            if has_state_init:
+        # ВАЖНО: в external-in НЕТ created_lt/created_at.
+        # Дальше идёт init (Maybe StateInit): 1 бит
+        has_init = s.load_uint(1)
+        if has_init:
+            try:
                 s.load_ref()
-        except Exception:
-            pass
+            except Exception:
+                pass
 
-        # body: maybe bit + ref
+        # Дальше body: 1 бит (есть ли ref)
+        has_body = s.load_uint(1)
         body_cell = None
-        try:
-            has_body = s.load_uint(1)
-            if has_body:
+        if has_body:
+            try:
                 body_cell = s.load_ref()
-        except Exception:
-            pass
+            except Exception as e:
+                logging.warning(f"[DEPOSIT] BOC: не удалось загрузить body ref: {e}")
+                return None
 
         if body_cell is None:
-            logging.warning("[DEPOSIT] BOC: body_cell не найден")
-            return None
+            logging.warning("[DEPOSIT] BOC: body_cell не найден (has_body=0)")
+            return {
+                "hash": tx_hash,
+                "to_raw": ext_dest,
+                "from_raw": "",
+                "value_nano": ext_value,
+            }
 
-        # Пробуем достать internal-сообщение из body
+        # Пробуем распарсить body как internal-сообщение
         internal = _parse_internal_from_body(body_cell)
         if internal:
             to_raw, from_raw, value_nano = internal
@@ -440,14 +435,30 @@ def parse_boc(boc_b64: str):
                 "value_nano": value_nano,
             }
 
-        # Fallback: body — это не internal, а что-то другое
-        # Тогда возвращаем external dest как to (для диагностики)
+        # body — не internal. Пробуем refs body_cell
+        try:
+            refs = body_cell.refs if hasattr(body_cell, 'refs') else []
+            for i, ref in enumerate(refs):
+                internal = _parse_internal_from_body(ref)
+                if internal:
+                    to_raw, from_raw, value_nano = internal
+                    logging.info(f"[DEPOSIT] internal from body.ref[{i}]: to={to_raw} value={value_nano} from={from_raw}")
+                    return {
+                        "hash": tx_hash,
+                        "to_raw": to_raw,
+                        "from_raw": from_raw,
+                        "value_nano": value_nano,
+                    }
+        except Exception as e:
+            logging.warning(f"[DEPOSIT] refs scan error: {e}")
+
+        # Fallback — возвращаем external dest
         logging.warning(f"[DEPOSIT] body не internal, fallback ext_dest={ext_dest}")
         return {
             "hash": tx_hash,
             "to_raw": ext_dest,
             "from_raw": "",
-            "value_nano": _ext_value,
+            "value_nano": ext_value,
         }
     except Exception as e:
         logging.error(f"[DEPOSIT] parse BOC error: {e}")
