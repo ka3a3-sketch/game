@@ -834,7 +834,7 @@ async def api_tasks_claim(request):
     new_bal = await update_balance(user_id, reward, is_demo=False)
     return web.json_response({"status": "success", "reward": reward, "new_balance": new_bal})
 
-# --- ИГРЫ (используем deduct_bet вместо update_balance(-bet)) ---
+# --- МИНЫ ---
 async def api_mines_start(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -886,6 +886,7 @@ async def api_mines_cashout(request):
     board_copy = game["board"]; del active_mines_games[user_id]
     return web.json_response({"status": "cashed_out", "winnings": winnings, "board": board_copy, "new_balance": new_bal})
 
+# --- ICE UPGRADE ---
 async def api_upgrade_play_ice(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -900,6 +901,7 @@ async def api_upgrade_play_ice(request):
     new_bal = await update_balance(user_id, win_amount, is_demo)
     return web.json_response({"status": "success", "is_win": is_win, "win_amount": win_amount, "new_balance": new_bal})
 
+# --- ESCAPE ---
 async def api_escape_play(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -915,6 +917,7 @@ async def api_escape_play(request):
     new_bal = await update_balance(user_id, win_amount, is_demo)
     return web.json_response({"status": "success", "is_win": is_win, "multiplier": multiplier, "win_amount": win_amount, "new_balance": new_bal})
 
+# --- РЕЙС ---
 async def api_reis_bet(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -959,6 +962,7 @@ async def api_reis_play(request):
         "win_amount": win_amount, "new_balance": new_bal
     })
 
+# --- АПГРЕЙД-КОЛЕСО ---
 async def api_giftwheel_prices(request):
     async with db_pool.acquire() as conn:
         rows = await conn.fetch("SELECT slug, name, price FROM gift_prices ORDER BY price ASC")
@@ -1026,17 +1030,43 @@ async def api_giftwheel_sell(request):
     data = await request.json()
     uids = data.get("uids", [])
     if not uids: return web.json_response({"error": "Invalid params"}, status=400)
+
     async with db_pool.acquire() as conn:
         rows = await conn.fetch(
             "SELECT id, gift_price, is_demo FROM user_gifts WHERE user_id = $1 AND id = ANY($2::int[])",
             user_id, uids
         )
         if not rows: return web.json_response({"error": "No gifts found"}, status=400)
-        total = sum(float(r["gift_price"]) * SELL_RATE for r in rows)
-        await conn.execute("DELETE FROM user_gifts WHERE user_id = $1 AND id = ANY($2::int[])", user_id, uids)
-    new_bal = await update_balance(user_id, total, is_demo=False)
-    return web.json_response({"status": "success", "amount": round(total, 2), "new_balance": new_bal})
 
+        real_total = 0.0
+        demo_total = 0.0
+        for r in rows:
+            price = float(r["gift_price"]) * SELL_RATE
+            if r["is_demo"]:
+                demo_total += price
+            else:
+                real_total += price
+
+        await conn.execute("DELETE FROM user_gifts WHERE user_id = $1 AND id = ANY($2::int[])", user_id, uids)
+
+    real_bal = None
+    demo_bal = None
+    if real_total > 0:
+        real_bal = await update_balance(user_id, real_total, is_demo=False)
+    if demo_total > 0:
+        demo_bal = await update_balance(user_id, demo_total, is_demo=True)
+
+    new_balance = real_bal if real_bal is not None else (demo_bal if demo_bal is not None else 0)
+
+    return web.json_response({
+        "status": "success",
+        "amount": round(real_total + demo_total, 2),
+        "amount_real": round(real_total, 2),
+        "amount_demo": round(demo_total, 2),
+        "new_balance": new_balance
+    })
+
+# --- ПЛИНКО ---
 PLINKO_HT = {
     "8": { "low": [5.6, 2.1, 1.1, 1, .5], "med": [13, 3, 1.3, .7, .4], "high": [29, 4, 1.5, .3, .2] },
     "10": { "low": [8.9, 3, 1.4, 1.1, 1, .5], "med": [22, 5, 2, 1.4, .6, .4], "high": [76, 10, 3, .9, .3, .2] },
@@ -1087,6 +1117,7 @@ async def api_plinko_play(request):
         "slot": slot, "mult": mult, "payout": payout, "new_balance": new_bal,
     })
 
+# --- КОРОВКА ---
 COW_N = 25
 def cow_pr(k: int) -> float:
     return 0.94 - 0.51 * ((k - 1) / 24) ** 2.2
@@ -1163,7 +1194,7 @@ async def cmd_start(message: types.Message):
     if len(parts) > 1 and parts[1].startswith("ref_"):
         try:
             ref_uid = int(parts[1].replace("ref_", ""))
-            if ref_uid != user_id:  # защита от самореферала
+            if ref_uid != user_id:
                 async with db_pool.acquire() as conn:
                     current = await conn.fetchval("SELECT referrer_id FROM users WHERE user_id = $1", user_id)
                     if current is None:
@@ -1172,7 +1203,6 @@ async def cmd_start(message: types.Message):
         except Exception as e:
             logging.warning(f"[REF] parse error: {e}")
 
-    # Сохраняем имя (если ещё не было)
     if first_name:
         async with db_pool.acquire() as conn:
             await conn.execute(
@@ -1199,7 +1229,6 @@ async def cmd_addbalance(message: types.Message):
     except Exception as e:
         await message.answer(f"❌ Ошибка: {e}")
 
-# ПРОМОКОДЫ (без изменений)
 @dp.message(Command("promo"))
 async def cmd_promo_help(message: types.Message):
     if message.from_user.id != ADMIN_TELEGRAM_ID: return
@@ -1279,7 +1308,6 @@ async def cmd_promo_delete(message: types.Message):
         await conn.execute("DELETE FROM promo_codes WHERE code = $1", args[1].strip().upper())
     await message.answer(f"🗑 Промокод удалён")
 
-# ЗАДАНИЯ (без изменений)
 @dp.message(Command("task"))
 async def cmd_task_help(message: types.Message):
     if message.from_user.id != ADMIN_TELEGRAM_ID: return
@@ -1406,7 +1434,7 @@ async def main():
     await runner.setup()
     site = web.TCPSite(runner, WEB_SERVER_HOST, WEB_SERVER_PORT)
     await site.start()
-    logging.info(f"API Server started")
+    logging.info(f"API Server started at http://{WEB_SERVER_HOST}:{WEB_SERVER_PORT}")
 
     asyncio.create_task(price_updater_loop())
 
