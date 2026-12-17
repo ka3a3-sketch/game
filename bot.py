@@ -337,13 +337,13 @@ def _parse_msg_address_int(s):
     return "", False
 
 def _parse_internal_from_body(body_cell):
-    """Парсит internal-сообщение из body. Возвращает (to_raw, from_raw, value_nano) или None."""
+    """Парсит internal-сообщение из body (Cell). Возвращает (to_raw, from_raw, value_nano) или None."""
     try:
         bs = body_cell.begin_parse()
         tag = bs.load_uint(1)
         if tag != 0:
             return None
-        bs.load_uint(3)  # ihr_disabled, bounce, bounced
+        bs.load_uint(3)
         from_raw, ok = _parse_msg_address_int(bs)
         if not ok:
             return None
@@ -354,6 +354,25 @@ def _parse_internal_from_body(body_cell):
         return to_raw, from_raw, value_nano
     except Exception as e:
         logging.error(f"[DEPOSIT] _parse_internal_from_body error: {e}")
+        return None
+
+def _parse_boc_body_inline(s):
+    """Пытается прочитать internal-сообщение из inline body (тот же slice)."""
+    try:
+        tag = s.load_uint(1)
+        if tag != 0:
+            return None
+        s.load_uint(3)
+        from_raw, ok = _parse_msg_address_int(s)
+        if not ok:
+            return None
+        to_raw, ok = _parse_msg_address_int(s)
+        if not ok:
+            return None
+        value_nano = s.load_coins()
+        return to_raw, from_raw, value_nano
+    except Exception as e:
+        logging.error(f"[DEPOSIT] _parse_boc_body_inline error: {e}")
         return None
 
 def parse_boc(boc_b64: str):
@@ -372,31 +391,24 @@ def parse_boc(boc_b64: str):
         tx_hash = base64.b64encode(root.hash).decode()
         s = root.begin_parse()
 
-        # info: ext_in_msg_info$10 (2 бита)
         info_tag = s.load_uint(2)
         if info_tag != 2:
             logging.warning(f"[DEPOSIT] BOC не external-in (info_tag={info_tag})")
             return None
 
-        # src: MsgAddressExt (2 бита)
         src_tag = s.load_uint(2)
         if src_tag == 1:
             length = s.load_uint(9)
             s.load_bytes((length + 7) // 8)
 
-        # dest: MsgAddressInt (2 бита)
         ext_dest, ok = _parse_msg_address_int(s)
         if not ok:
             logging.warning("[DEPOSIT] BOC: не удалось прочитать ext dest")
             return None
 
-        # import_fee: Grams
         _import_fee = s.load_coins()
-        # value: Grams (в relaxed-версии есть)
         ext_value = s.load_coins()
 
-        # ВАЖНО: в external-in НЕТ created_lt/created_at.
-        # Дальше идёт init (Maybe StateInit): 1 бит
         has_init = s.load_uint(1)
         if has_init:
             try:
@@ -404,55 +416,35 @@ def parse_boc(boc_b64: str):
             except Exception:
                 pass
 
-        # Дальше body: 1 бит (есть ли ref)
-        has_body = s.load_uint(1)
-        body_cell = None
-        if has_body:
+        body_is_ref = s.load_uint(1)
+
+        if body_is_ref:
             try:
                 body_cell = s.load_ref()
-            except Exception as e:
-                logging.warning(f"[DEPOSIT] BOC: не удалось загрузить body ref: {e}")
-                return None
-
-        if body_cell is None:
-            logging.warning("[DEPOSIT] BOC: body_cell не найден (has_body=0)")
-            return {
-                "hash": tx_hash,
-                "to_raw": ext_dest,
-                "from_raw": "",
-                "value_nano": ext_value,
-            }
-
-        # Пробуем распарсить body как internal-сообщение
-        internal = _parse_internal_from_body(body_cell)
-        if internal:
-            to_raw, from_raw, value_nano = internal
-            logging.info(f"[DEPOSIT] internal from body: to={to_raw} value={value_nano} from={from_raw}")
-            return {
-                "hash": tx_hash,
-                "to_raw": to_raw,
-                "from_raw": from_raw,
-                "value_nano": value_nano,
-            }
-
-        # body — не internal. Пробуем refs body_cell
-        try:
-            refs = body_cell.refs if hasattr(body_cell, 'refs') else []
-            for i, ref in enumerate(refs):
-                internal = _parse_internal_from_body(ref)
+                internal = _parse_internal_from_body(body_cell)
                 if internal:
                     to_raw, from_raw, value_nano = internal
-                    logging.info(f"[DEPOSIT] internal from body.ref[{i}]: to={to_raw} value={value_nano} from={from_raw}")
+                    logging.info(f"[DEPOSIT] internal from body ref: to={to_raw} value={value_nano} from={from_raw}")
                     return {
                         "hash": tx_hash,
                         "to_raw": to_raw,
                         "from_raw": from_raw,
                         "value_nano": value_nano,
                     }
-        except Exception as e:
-            logging.warning(f"[DEPOSIT] refs scan error: {e}")
+            except Exception as e:
+                logging.warning(f"[DEPOSIT] body ref error: {e}")
+        else:
+            internal = _parse_boc_body_inline(s)
+            if internal:
+                to_raw, from_raw, value_nano = internal
+                logging.info(f"[DEPOSIT] internal from body inline: to={to_raw} value={value_nano} from={from_raw}")
+                return {
+                    "hash": tx_hash,
+                    "to_raw": to_raw,
+                    "from_raw": from_raw,
+                    "value_nano": value_nano,
+                }
 
-        # Fallback — возвращаем external dest
         logging.warning(f"[DEPOSIT] body не internal, fallback ext_dest={ext_dest}")
         return {
             "hash": tx_hash,
@@ -465,23 +457,44 @@ def parse_boc(boc_b64: str):
         return None
 
 async def verify_tx_via_tonapi(tx_hash_b64: str):
+    """Ищет транзакцию по хешу сообщения и возвращает данные in_msg."""
     import base64
     try:
         h = base64.b64decode(tx_hash_b64).hex()
     except Exception:
         h = tx_hash_b64
-    url = f"{TONAPI_BASE}/blockchain/messages/{h}/transaction"
+
     headers = {"Authorization": f"Bearer {TONAPI_KEY}"}
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                if resp.status != 200:
-                    logging.info(f"[DEPOSIT] TonAPI msg tx {resp.status}")
-                    return None
-                return await resp.json()
-    except Exception as e:
-        logging.error(f"[DEPOSIT] TonAPI error: {e}")
-        return None
+
+    endpoints = [
+        f"{TONAPI_BASE}/blockchain/messages/{h}/transaction",
+        f"{TONAPI_BASE}/blockchain/transactions/{h}",
+    ]
+
+    for url in endpoints:
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                    if resp.status != 200:
+                        continue
+                    data = await resp.json()
+                    in_msg = data.get("in_msg") or {}
+                    if not in_msg:
+                        continue
+                    to_addr = (in_msg.get("destination") or {}).get("address") or ""
+                    from_addr = (in_msg.get("source") or {}).get("address") or ""
+                    value_nano = int(in_msg.get("value", 0) or 0)
+                    if not to_addr or value_nano <= 0:
+                        continue
+                    return {
+                        "to_raw": to_addr,
+                        "from_raw": from_addr,
+                        "value_nano": value_nano,
+                    }
+        except Exception as e:
+            logging.error(f"[DEPOSIT] TonAPI error ({url}): {e}")
+
+    return None
 
 async def api_deposit(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
