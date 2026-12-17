@@ -294,7 +294,7 @@ async def api_get_balance(request):
     result["deposit_bonus_pct"] = float(bonus or 0)
     return web.json_response(result)
 
-# ===== БЕЗОПАСНЫЙ ДЕПОЗИТ =====
+# ===== НОВЫЙ ДЕПОЗИТ: НЕ ПАРСИМ BOC, ИЩЕМ В TONAPI =====
 def _get_root_cell(res):
     try:
         from pytoniq_core import Cell as _Cell
@@ -316,68 +316,9 @@ def _get_root_cell(res):
                 return item
     return None
 
-def _parse_msg_address_int(s):
-    """Читает MsgAddressInt из slice, возвращает (raw_str, ok)."""
-    tag = s.load_uint(2)
-    if tag == 2:  # addr_std
-        anycast = s.load_uint(1)
-        if anycast:
-            s.load_uint(8)
-        wc = s.load_int(8)
-        addr_bytes = s.load_bytes(32)
-        return f"{wc}:{addr_bytes.hex()}", True
-    elif tag == 3:  # addr_var
-        anycast = s.load_uint(1)
-        if anycast:
-            s.load_uint(8)
-        length = s.load_uint(9)
-        wc = s.load_int(32)
-        addr_bytes = s.load_bytes(length // 8)
-        return f"{wc}:{addr_bytes.hex()}", True
-    return "", False
-
-def _parse_internal_from_body(body_cell):
-    """Парсит internal-сообщение из body (Cell). Возвращает (to_raw, from_raw, value_nano) или None."""
-    try:
-        bs = body_cell.begin_parse()
-        tag = bs.load_uint(1)
-        if tag != 0:
-            return None
-        bs.load_uint(3)
-        from_raw, ok = _parse_msg_address_int(bs)
-        if not ok:
-            return None
-        to_raw, ok = _parse_msg_address_int(bs)
-        if not ok:
-            return None
-        value_nano = bs.load_coins()
-        return to_raw, from_raw, value_nano
-    except Exception as e:
-        logging.error(f"[DEPOSIT] _parse_internal_from_body error: {e}")
-        return None
-
-def _parse_boc_body_inline(s):
-    """Пытается прочитать internal-сообщение из inline body (тот же slice)."""
-    try:
-        tag = s.load_uint(1)
-        if tag != 0:
-            return None
-        s.load_uint(3)
-        from_raw, ok = _parse_msg_address_int(s)
-        if not ok:
-            return None
-        to_raw, ok = _parse_msg_address_int(s)
-        if not ok:
-            return None
-        value_nano = s.load_coins()
-        return to_raw, from_raw, value_nano
-    except Exception as e:
-        logging.error(f"[DEPOSIT] _parse_boc_body_inline error: {e}")
-        return None
-
-def parse_boc(boc_b64: str):
+def extract_boc_hash(boc_b64: str):
+    """Извлекает hash корневой ячейки BOC. Только для черновой идемпотентности."""
     if not _HAS_PYTONIQ:
-        logging.error("[DEPOSIT] pytoniq-core не установлен")
         return None
     try:
         import base64
@@ -385,115 +326,63 @@ def parse_boc(boc_b64: str):
         res = Cell.from_boc(raw)
         root = _get_root_cell(res)
         if root is None:
-            logging.error(f"[DEPOSIT] BOC: root Cell не найден (тип {type(res)})")
             return None
-
-        tx_hash = base64.b64encode(root.hash).decode()
-        s = root.begin_parse()
-
-        info_tag = s.load_uint(2)
-        if info_tag != 2:
-            logging.warning(f"[DEPOSIT] BOC не external-in (info_tag={info_tag})")
-            return None
-
-        src_tag = s.load_uint(2)
-        if src_tag == 1:
-            length = s.load_uint(9)
-            s.load_bytes((length + 7) // 8)
-
-        ext_dest, ok = _parse_msg_address_int(s)
-        if not ok:
-            logging.warning("[DEPOSIT] BOC: не удалось прочитать ext dest")
-            return None
-
-        _import_fee = s.load_coins()
-        ext_value = s.load_coins()
-
-        has_init = s.load_uint(1)
-        if has_init:
-            try:
-                s.load_ref()
-            except Exception:
-                pass
-
-        body_is_ref = s.load_uint(1)
-
-        if body_is_ref:
-            try:
-                body_cell = s.load_ref()
-                internal = _parse_internal_from_body(body_cell)
-                if internal:
-                    to_raw, from_raw, value_nano = internal
-                    logging.info(f"[DEPOSIT] internal from body ref: to={to_raw} value={value_nano} from={from_raw}")
-                    return {
-                        "hash": tx_hash,
-                        "to_raw": to_raw,
-                        "from_raw": from_raw,
-                        "value_nano": value_nano,
-                    }
-            except Exception as e:
-                logging.warning(f"[DEPOSIT] body ref error: {e}")
-        else:
-            internal = _parse_boc_body_inline(s)
-            if internal:
-                to_raw, from_raw, value_nano = internal
-                logging.info(f"[DEPOSIT] internal from body inline: to={to_raw} value={value_nano} from={from_raw}")
-                return {
-                    "hash": tx_hash,
-                    "to_raw": to_raw,
-                    "from_raw": from_raw,
-                    "value_nano": value_nano,
-                }
-
-        logging.warning(f"[DEPOSIT] body не internal, fallback ext_dest={ext_dest}")
-        return {
-            "hash": tx_hash,
-            "to_raw": ext_dest,
-            "from_raw": "",
-            "value_nano": ext_value,
-        }
+        return base64.b64encode(root.hash).decode()
     except Exception as e:
-        logging.error(f"[DEPOSIT] parse BOC error: {e}")
+        logging.error(f"[DEPOSIT] extract_boc_hash error: {e}")
         return None
 
-async def verify_tx_via_tonapi(tx_hash_b64: str):
-    """Ищет транзакцию по хешу сообщения и возвращает данные in_msg."""
-    import base64
-    try:
-        h = base64.b64decode(tx_hash_b64).hex()
-    except Exception:
-        h = tx_hash_b64
-
+async def find_deposit_in_tonapi(amount_ton: float):
+    """
+    Ищет в последних транзакциях merchant свежую in_msg с value ≈ amount_ton * 1e9.
+    Возвращает dict: {tx_hash, value_nano, utime, source, dest} или None.
+    """
+    url = f"{TONAPI_BASE}/blockchain/accounts/{MERCHANT_WALLET_RAW}/transactions?limit=30"
     headers = {"Authorization": f"Bearer {TONAPI_KEY}"}
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
+                if resp.status != 200:
+                    logging.warning(f"[DEPOSIT] TonAPI {resp.status}: {await resp.text()}")
+                    return None
+                data = await resp.json()
+    except Exception as e:
+        logging.error(f"[DEPOSIT] TonAPI error: {e}")
+        return None
 
-    endpoints = [
-        f"{TONAPI_BASE}/blockchain/messages/{h}/transaction",
-        f"{TONAPI_BASE}/blockchain/transactions/{h}",
-    ]
+    transactions = data.get("transactions", [])
+    now = time.time()
+    target_nano = amount_ton * 1_000_000_000
+    # Допуск: ±5% (на случай комиссии/округлений)
+    min_val = int(target_nano * 0.95)
+    max_val = int(target_nano * 1.05)
 
-    for url in endpoints:
-        try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                    if resp.status != 200:
-                        continue
-                    data = await resp.json()
-                    in_msg = data.get("in_msg") or {}
-                    if not in_msg:
-                        continue
-                    to_addr = (in_msg.get("destination") or {}).get("address") or ""
-                    from_addr = (in_msg.get("source") or {}).get("address") or ""
-                    value_nano = int(in_msg.get("value", 0) or 0)
-                    if not to_addr or value_nano <= 0:
-                        continue
-                    return {
-                        "to_raw": to_addr,
-                        "from_raw": from_addr,
-                        "value_nano": value_nano,
-                    }
-        except Exception as e:
-            logging.error(f"[DEPOSIT] TonAPI error ({url}): {e}")
-
+    for tx in transactions:
+        in_msg = tx.get("in_msg") or {}
+        if not in_msg:
+            continue
+        # Только входящие (int_msg)
+        if in_msg.get("msg_type") != "int_msg":
+            continue
+        dest = (in_msg.get("destination") or {}).get("address", "")
+        if dest != MERCHANT_WALLET_RAW:
+            continue
+        value = int(in_msg.get("value", 0) or 0)
+        if value < min_val or value > max_val:
+            continue
+        utime = tx.get("utime", 0)
+        if now - utime > 900:  # только свежие (15 мин)
+            continue
+        in_msg_hash = in_msg.get("hash") or tx.get("hash")
+        if not in_msg_hash:
+            continue
+        return {
+            "tx_hash": in_msg_hash,
+            "value_nano": value,
+            "utime": utime,
+            "source": (in_msg.get("source") or {}).get("address", ""),
+            "dest": dest,
+        }
     return None
 
 async def api_deposit(request):
@@ -502,56 +391,69 @@ async def api_deposit(request):
     user_id = user_data.get("id")
     data = await request.json()
     boc = data.get("boc", "")
+    amount_ton = float(data.get("amount_ton", 0) or 0)
+
     if not boc:
         return web.json_response({"error": "Invalid params: boc required"}, status=400)
+    if amount_ton <= 0:
+        return web.json_response({"error": "Invalid params: amount_ton required"}, status=400)
 
-    parsed = parse_boc(boc)
-    if not parsed:
+    # 1) Из BOC берём только hash для черновой идемпотентности
+    boc_hash = extract_boc_hash(boc)
+    if not boc_hash:
         return web.json_response({"error": "Invalid BOC"}, status=400)
 
-    logging.info(f"[DEPOSIT] parsed: to={parsed.get('to_raw')} value={parsed.get('value_nano')} from={parsed.get('from_raw')}")
-
-    tx_hash_b64 = parsed["hash"]
-    to_raw = parsed["to_raw"]
-    value_nano = parsed["value_nano"]
-
-    if to_raw != MERCHANT_WALLET_RAW:
-        logging.warning(f"[DEPOSIT] Wrong dest: {to_raw} != {MERCHANT_WALLET_RAW}")
-        return web.json_response({"error": "Wrong destination"}, status=400)
-
     async with db_pool.acquire() as conn:
-        exists = await conn.fetchval("SELECT 1 FROM deposits WHERE tx_hash = $1", tx_hash_b64)
+        exists = await conn.fetchval("SELECT 1 FROM deposits WHERE tx_hash = $1", boc_hash)
         if exists:
             return web.json_response({"error": "Already credited"}, status=400)
 
-    amount_ton = value_nano / 1_000_000_000
-    if amount_ton <= 0:
-        return web.json_response({"error": "Invalid amount"}, status=400)
-
-    tx = None
-    for _attempt in range(3):
-        tx = await verify_tx_via_tonapi(tx_hash_b64)
-        if tx:
+    # 2) Ищем транзакцию в TonAPI (5 попыток × 3 сек = 15 сек)
+    deposit_info = None
+    for attempt in range(5):
+        deposit_info = await find_deposit_in_tonapi(amount_ton)
+        if deposit_info:
             break
-        await asyncio.sleep(2)
-    if not tx:
-        logging.info(f"[DEPOSIT] TonAPI не нашёл tx за 6с, но BOC валиден — зачисляем {amount_ton} TON для {user_id}")
+        await asyncio.sleep(3)
 
+    if not deposit_info:
+        logging.warning(f"[DEPOSIT] Не нашли транзакцию {amount_ton} TON в TonAPI для user {user_id}")
+        return web.json_response({"error": "Транзакция ещё не подтверждена, попробуйте через несколько секунд"}, status=400)
+
+    in_msg_hash = deposit_info["tx_hash"]
+    value_nano = deposit_info["value_nano"]
+    amount_real = value_nano / 1_000_000_000
+
+    logging.info(f"[DEPOSIT] Найдено: hash={in_msg_hash} value={value_nano} ({amount_real} TON) from={deposit_info['source']}")
+
+    # 3) Проверяем, что in_msg.hash не использовался
+    async with db_pool.acquire() as conn:
+        exists = await conn.fetchval("SELECT 1 FROM deposits WHERE tx_hash = $1", in_msg_hash)
+        if exists:
+            return web.json_response({"error": "Already credited"}, status=400)
+
+    # 4) Начисляем + бонус
     async with db_pool.acquire() as conn:
         try:
-            await conn.execute("INSERT INTO deposits (tx_hash, user_id, amount) VALUES ($1, $2, $3)", tx_hash_b64, user_id, amount_ton)
+            # Сохраняем по in_msg_hash (истинный ключ)
+            await conn.execute("INSERT INTO deposits (tx_hash, user_id, amount) VALUES ($1, $2, $3)", in_msg_hash, user_id, amount_real)
         except Exception:
             return web.json_response({"error": "Already credited"}, status=400)
+        # Дополнительно сохраняем boc_hash, чтобы повторный тот же BOC не прошёл (не критично)
+        try:
+            await conn.execute("INSERT INTO deposits (tx_hash, user_id, amount) VALUES ($1, $2, $3)", boc_hash, user_id, amount_real)
+        except Exception:
+            pass
         bonus_row = await conn.fetchrow("SELECT deposit_bonus_pct FROM users WHERE user_id = $1", user_id)
         bonus_pct = float(bonus_row["deposit_bonus_pct"] or 0) if bonus_row else 0.0
-        bonus_amount = round(amount_ton * (bonus_pct / 100.0), 4) if bonus_pct > 0 else 0.0
+        bonus_amount = round(amount_real * (bonus_pct / 100.0), 4) if bonus_pct > 0 else 0.0
         if bonus_pct > 0:
             await conn.execute("UPDATE users SET deposit_bonus_pct = 0 WHERE user_id = $1", user_id)
-    credited = amount_ton + bonus_amount
+    credited = amount_real + bonus_amount
     new_bal = await update_balance(user_id, credited, is_demo=False)
     return web.json_response({
         "status": "success", "new_balance": new_bal,
-        "amount": round(amount_ton, 2),
+        "amount": round(amount_real, 2),
         "bonus_pct": bonus_pct, "bonus_amount": round(bonus_amount, 2)
     })
 
