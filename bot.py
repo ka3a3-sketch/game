@@ -60,6 +60,20 @@ DAILY_AMOUNT = 0.05
 DAILY_MIN_MONTHLY_DEPOSIT = 1.5
 MSK_TZ = timezone(timedelta(hours=3))
 
+# Константы уровней
+LEVEL_COST = 0.15
+LEVEL1_REQ_DEPOSIT = 2.0
+LEVEL1_REQ_WAGERED = 5.0
+LEVEL1_REQ_REFS = 1
+LEVEL1_REQ_REF_DEPOSIT = 0.1
+LEVEL2_REQ_DEPOSIT = 10.0
+LEVEL2_REQ_WAGERED = 25.0
+LEVEL2_REQ_REFS = 5
+
+LEVEL2_WEEKLY_LIMIT = 5.0
+LEVEL3_WEEKLY_LIMIT = 15.0
+WITHDRAW_MIN = 1.0
+
 # --- БАЗА ДАННЫХ ---
 async def init_db():
     global db_pool
@@ -78,6 +92,9 @@ async def init_db():
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS wager_needed DOUBLE PRECISION DEFAULT 0")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name TEXT")
         await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_url TEXT")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS level INT DEFAULT 1")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS total_wagered DOUBLE PRECISION DEFAULT 0")
+        await conn.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS total_deposited DOUBLE PRECISION DEFAULT 0")
 
         await conn.execute("""
             CREATE TABLE IF NOT EXISTS withdrawals (
@@ -211,7 +228,7 @@ async def get_user(user_id):
     async with db_pool.acquire() as conn:
         await conn.execute("INSERT INTO users (user_id) VALUES ($1) ON CONFLICT (user_id) DO NOTHING", user_id)
         row = await conn.fetchrow(
-            "SELECT balance, demo_balance, wager_needed, ref_balance FROM users WHERE user_id = $1",
+            "SELECT balance, demo_balance, wager_needed, ref_balance, level FROM users WHERE user_id = $1",
             user_id
         )
         return {
@@ -219,6 +236,7 @@ async def get_user(user_id):
             "demo_balance": row['demo_balance'],
             "wager_needed": row['wager_needed'] or 0,
             "ref_balance": row['ref_balance'] or 0,
+            "level": int(row['level'] or 1),
         }
 
 async def update_balance(user_id, amount, is_demo=False):
@@ -229,7 +247,7 @@ async def update_balance(user_id, amount, is_demo=False):
         return row[0]
 
 async def deduct_bet(user_id, bet, is_demo=False):
-    """Списывает ставку. Если не демо — уменьшает wager_needed."""
+    """Списывает ставку. Если не демо — уменьшает wager_needed и увеличивает total_wagered."""
     new_bal = await update_balance(user_id, -bet, is_demo)
     if not is_demo:
         async with db_pool.acquire() as conn:
@@ -237,6 +255,7 @@ async def deduct_bet(user_id, bet, is_demo=False):
             if w and float(w) > 0:
                 new_w = max(0.0, float(w) - bet)
                 await conn.execute("UPDATE users SET wager_needed = $1 WHERE user_id = $2", new_w, user_id)
+            await conn.execute("UPDATE users SET total_wagered = total_wagered + $1 WHERE user_id = $2", bet, user_id)
     return new_bal
 
 async def save_user_profile(user_id, user_data):
@@ -459,11 +478,13 @@ async def api_deposit(request):
     if not boc_hash:
         return web.json_response({"error": "Invalid BOC"}, status=400)
 
+    # Идемпотентность по boc_hash: если этот BOC уже был — сразу отказ
     async with db_pool.acquire() as conn:
         exists = await conn.fetchval("SELECT 1 FROM deposits WHERE tx_hash = $1", boc_hash)
         if exists:
             return web.json_response({"error": "Already credited"}, status=400)
 
+    # Ищем транзакцию в TonAPI
     deposit_info = None
     for attempt in range(10):
         deposit_info = await find_deposit_in_tonapi(amount_ton)
@@ -486,9 +507,9 @@ async def api_deposit(request):
         if exists:
             return web.json_response({"error": "Already credited"}, status=400)
 
-    # Начисляем + бонус промокода
     async with db_pool.acquire() as conn:
         try:
+            # Сохраняем и in_msg_hash, и boc_hash (in_msg_hash — настоящий ключ, boc_hash — для идемпотентности повторного запроса)
             await conn.execute("INSERT INTO deposits (tx_hash, user_id, amount) VALUES ($1, $2, $3)", in_msg_hash, user_id, amount_real)
         except Exception:
             return web.json_response({"error": "Already credited"}, status=400)
@@ -496,13 +517,18 @@ async def api_deposit(request):
             await conn.execute("INSERT INTO deposits (tx_hash, user_id, amount) VALUES ($1, $2, $3)", boc_hash, user_id, amount_real)
         except Exception:
             pass
+
+        # total_deposited — увеличиваем только один раз (по in_msg_hash)
+        await conn.execute("UPDATE users SET total_deposited = total_deposited + $1 WHERE user_id = $2", amount_real, user_id)
+
+        # Бонус промокода
         bonus_row = await conn.fetchrow("SELECT deposit_bonus_pct FROM users WHERE user_id = $1", user_id)
         bonus_pct = float(bonus_row["deposit_bonus_pct"] or 0) if bonus_row else 0.0
         bonus_amount = round(amount_real * (bonus_pct / 100.0), 4) if bonus_pct > 0 else 0.0
         if bonus_pct > 0:
             await conn.execute("UPDATE users SET deposit_bonus_pct = 0 WHERE user_id = $1", user_id)
 
-    # РЕФЕРАЛЬНАЯ НАГРАДА (10% от чистого депозита)
+    # РЕФЕРАЛЬНАЯ НАГРАДА
     async with db_pool.acquire() as conn:
         referrer_id = await conn.fetchval("SELECT referrer_id FROM users WHERE user_id = $1", user_id)
         if referrer_id and int(referrer_id) != int(user_id):
@@ -532,13 +558,22 @@ async def api_withdraw(request):
     data = await request.json()
     amount = float(data.get("amount", 0))
     wallet = data.get("wallet", "").strip()
-    if amount < 100: return web.json_response({"error": "Минималка 100 GRAM"}, status=400)
-    if not wallet: return web.json_response({"error": "Некорректный кошелек"}, status=400)
+    if amount < WITHDRAW_MIN:
+        return web.json_response({"error": f"Минималка {WITHDRAW_MIN} GRAM"}, status=400)
+    if not wallet:
+        return web.json_response({"error": "Некорректный кошелек"}, status=400)
 
     async with db_pool.acquire() as conn:
-        user_row = await conn.fetchrow("SELECT balance, wager_needed FROM users WHERE user_id = $1", user_id)
+        user_row = await conn.fetchrow(
+            "SELECT balance, wager_needed, level FROM users WHERE user_id = $1", user_id
+        )
         if not user_row:
             return web.json_response({"error": "Пользователь не найден"}, status=400)
+
+        level = int(user_row["level"] or 1)
+        if level < 2:
+            return web.json_response({"error": "Вывод средств доступен со 2 уровня"}, status=400)
+
         balance = float(user_row["balance"] or 0)
         wager = float(user_row["wager_needed"] or 0)
         available = balance - wager
@@ -549,23 +584,60 @@ async def api_withdraw(request):
                 }, status=400)
             return web.json_response({"error": "Недостаточно средств"}, status=400)
 
-        result = await conn.execute("UPDATE users SET balance = balance - $1 WHERE user_id = $2 AND balance >= $1", amount, user_id)
+        # Недельный лимит (скользящие 7 дней, считаем только completed)
+        weekly_limit = LEVEL2_WEEKLY_LIMIT if level == 2 else LEVEL3_WEEKLY_LIMIT
+        week_ago = datetime.now() - timedelta(days=7)
+        used_week = await conn.fetchval("""
+            SELECT COALESCE(SUM(amount), 0) FROM withdrawals
+            WHERE user_id = $1 AND status = 'completed' AND created_at >= $2
+        """, user_id, week_ago)
+        used_week = float(used_week or 0)
+        if used_week + amount > weekly_limit:
+            remaining = max(0, weekly_limit - used_week)
+            return web.json_response({
+                "error": f"Недельный лимит вывода: {weekly_limit:.0f} GRAM. Доступно ещё: {remaining:.2f} GRAM"
+            }, status=400)
+
+        # Списываем и создаём заявку
+        result = await conn.execute(
+            "UPDATE users SET balance = balance - $1 WHERE user_id = $2 AND balance >= $1",
+            amount, user_id
+        )
         if result == "UPDATE 0":
             return web.json_response({"error": "Недостаточно средств"}, status=400)
-        row = await conn.fetchrow("INSERT INTO withdrawals (user_id, amount, wallet) VALUES ($1, $2, $3) RETURNING id", user_id, amount, wallet)
+        row = await conn.fetchrow(
+            "INSERT INTO withdrawals (user_id, amount, wallet) VALUES ($1, $2, $3) RETURNING id",
+            user_id, amount, wallet
+        )
         withdraw_id = row['id']
         row_bal = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", user_id)
         new_bal = row_bal['balance']
 
-    await bot.send_message(user_id, f"⏳ **Заявка на вывод принята**\nСумма: {amount} GRAM\nКошелек: `{wallet}`", parse_mode="Markdown")
+    # Сообщение пользователю (заявка создана)
+    await bot.send_message(
+        user_id,
+        f"⏳ **Заявка на вывод создана**\nСумма: {amount} GRAM\nКошелек: `{wallet}`\n\nОжидайте решения модератора.",
+        parse_mode="Markdown"
+    )
+
+    # Сообщение админу с кнопками
     username = user_data.get("username", "Unknown")
     builder = InlineKeyboardBuilder()
-    builder.button(text="✅ Одобрить", callback_data=f"wd_approve_{withdraw_id}")
+    builder.button(text="✅ Принять", callback_data=f"wd_approve_{withdraw_id}")
     builder.button(text="❌ Отклонить", callback_data=f"wd_reject_{withdraw_id}")
     try:
-        await bot.send_message(ADMIN_TELEGRAM_ID, f"🚨 **Новая заявка #{withdraw_id}**\nИгрок: @{username} (`{user_id}`)\nСумма: {amount} GRAM\nКошелек: `{wallet}`", reply_markup=builder.as_markup(), parse_mode="Markdown")
+        await bot.send_message(
+            ADMIN_TELEGRAM_ID,
+            f"🚨 **Новая заявка на вывод #{withdraw_id}**\n"
+            f"Игрок: @{username} (`{user_id}`)\n"
+            f"Уровень: {level}\n"
+            f"Сумма: **{amount} GRAM**\n"
+            f"Кошелек: `{wallet}`",
+            reply_markup=builder.as_markup(),
+            parse_mode="Markdown"
+        )
     except: pass
-    return web.json_response({"status": "success", "new_balance": new_bal})
+    return web.json_response({"status": "success", "new_balance": new_bal, "withdraw_id": withdraw_id})
 
 # ===== РЕФЕРАЛЫ API =====
 async def api_ref_info(request):
@@ -673,6 +745,142 @@ async def api_daily_claim(request):
             return web.json_response({"error": "Бонус уже получен сегодня"}, status=400)
     new_bal = await update_balance(user_id, DAILY_AMOUNT, is_demo=False)
     return web.json_response({"status": "success", "amount": DAILY_AMOUNT, "new_balance": new_bal})
+
+# ===== УРОВНИ API =====
+async def api_level_info(request):
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+    async with db_pool.acquire() as conn:
+        user = await conn.fetchrow(
+            "SELECT level, total_wagered, total_deposited, balance FROM users WHERE user_id = $1",
+            user_id
+        )
+        if not user:
+            return web.json_response({"error": "Пользователь не найден"}, status=400)
+
+        refs_with_deposit = await conn.fetchval("""
+            SELECT COUNT(*) FROM users u
+            WHERE u.referrer_id = $1
+            AND (SELECT COALESCE(SUM(amount), 0) FROM deposits WHERE user_id = u.user_id) >= $2
+        """, user_id, LEVEL1_REQ_REF_DEPOSIT)
+        refs_all = await conn.fetchval(
+            "SELECT COUNT(*) FROM users WHERE referrer_id = $1", user_id
+        )
+
+        # Недельный лимит
+        week_ago = datetime.now() - timedelta(days=7)
+        used_week = await conn.fetchval("""
+            SELECT COALESCE(SUM(amount), 0) FROM withdrawals
+            WHERE user_id = $1 AND status = 'completed' AND created_at >= $2
+        """, user_id, week_ago)
+
+    level = int(user["level"] or 1)
+    total_wagered = float(user["total_wagered"] or 0)
+    total_deposited = float(user["total_deposited"] or 0)
+    balance = float(user["balance"] or 0)
+    refs_with_deposit = int(refs_with_deposit or 0)
+    refs_all = int(refs_all or 0)
+    used_week = float(used_week or 0)
+
+    result = {
+        "level": level,
+        "total_wagered": total_wagered,
+        "total_deposited": total_deposited,
+        "balance": balance,
+        "refs_with_deposit": refs_with_deposit,
+        "refs_all": refs_all,
+        "cost": LEVEL_COST,
+        "weekly_limit_used": used_week,
+        "weekly_limit_max": LEVEL2_WEEKLY_LIMIT if level == 2 else (LEVEL3_WEEKLY_LIMIT if level == 3 else 0),
+        "can_pay": balance >= LEVEL_COST,
+    }
+
+    if level == 1:
+        result["next_level"] = 2
+        result["req_deposit"] = LEVEL1_REQ_DEPOSIT
+        result["req_wagered"] = LEVEL1_REQ_WAGERED
+        result["req_refs"] = LEVEL1_REQ_REFS
+        result["req_refs_deposit"] = LEVEL1_REQ_REF_DEPOSIT
+        result["can_upgrade"] = (
+            total_deposited >= LEVEL1_REQ_DEPOSIT
+            and total_wagered >= LEVEL1_REQ_WAGERED
+            and refs_with_deposit >= LEVEL1_REQ_REFS
+        )
+    elif level == 2:
+        result["next_level"] = 3
+        result["req_deposit"] = LEVEL2_REQ_DEPOSIT
+        result["req_wagered"] = LEVEL2_REQ_WAGERED
+        result["req_refs"] = LEVEL2_REQ_REFS
+        result["can_upgrade"] = (
+            total_deposited >= LEVEL2_REQ_DEPOSIT
+            and total_wagered >= LEVEL2_REQ_WAGERED
+            and refs_all >= LEVEL2_REQ_REFS
+        )
+    else:
+        result["next_level"] = None
+        result["can_upgrade"] = False
+
+    return web.json_response(result)
+
+async def api_level_upgrade(request):
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+
+    async with db_pool.acquire() as conn:
+        user = await conn.fetchrow(
+            "SELECT level, total_wagered, total_deposited, balance FROM users WHERE user_id = $1",
+            user_id
+        )
+        if not user:
+            return web.json_response({"error": "Пользователь не найден"}, status=400)
+
+        level = int(user["level"] or 1)
+        if level >= 3:
+            return web.json_response({"error": "Максимальный уровень"}, status=400)
+
+        total_wagered = float(user["total_wagered"] or 0)
+        total_deposited = float(user["total_deposited"] or 0)
+        balance = float(user["balance"] or 0)
+
+        refs_with_deposit = await conn.fetchval("""
+            SELECT COUNT(*) FROM users u
+            WHERE u.referrer_id = $1
+            AND (SELECT COALESCE(SUM(amount), 0) FROM deposits WHERE user_id = u.user_id) >= $2
+        """, user_id, LEVEL1_REQ_REF_DEPOSIT)
+        refs_all = await conn.fetchval(
+            "SELECT COUNT(*) FROM users WHERE referrer_id = $1", user_id
+        )
+        refs_with_deposit = int(refs_with_deposit or 0)
+        refs_all = int(refs_all or 0)
+
+        ok = False
+        if level == 1:
+            ok = (
+                total_deposited >= LEVEL1_REQ_DEPOSIT
+                and total_wagered >= LEVEL1_REQ_WAGERED
+                and refs_with_deposit >= LEVEL1_REQ_REFS
+            )
+        elif level == 2:
+            ok = (
+                total_deposited >= LEVEL2_REQ_DEPOSIT
+                and total_wagered >= LEVEL2_REQ_WAGERED
+                and refs_all >= LEVEL2_REQ_REFS
+            )
+
+        if not ok:
+            return web.json_response({"error": "Не выполнены условия для перехода"}, status=400)
+        if balance < LEVEL_COST:
+            return web.json_response({"error": f"Недостаточно средств (нужно {LEVEL_COST} GRAM)"}, status=400)
+
+        new_level = level + 1
+        await conn.execute(
+            "UPDATE users SET level = $1, balance = balance - $2 WHERE user_id = $3",
+            new_level, LEVEL_COST, user_id
+        )
+
+    return web.json_response({"status": "success", "new_level": new_level})
 
 # ===== ПРОМОКОДЫ API =====
 async def api_promo_activate(request):
@@ -1189,7 +1397,6 @@ async def cmd_start(message: types.Message):
     first_name = message.from_user.first_name
     await get_user(user_id)
 
-    # Реферальная ссылка
     parts = (message.text or "").split()
     if len(parts) > 1 and parts[1].startswith("ref_"):
         try:
@@ -1385,13 +1592,26 @@ async def process_withdrawal_admin(callback: types.CallbackQuery):
         user_id, amount, wallet = row['user_id'], row['amount'], row['wallet']
         if action == "approve":
             await conn.execute("UPDATE withdrawals SET status = 'completed' WHERE id = $1", wd_id)
-            try: await bot.send_message(user_id, f"✅ Вывод **{amount} GRAM** выполнен!\nКошелек: `{wallet}`", parse_mode="Markdown")
+            try:
+                await bot.send_message(
+                    user_id,
+                    f"✅ Ваша заявка на вывод **{amount} GRAM** в обработке.\n"
+                    f"Обработка занимает до недели.\n"
+                    f"В случае вопросов пишите в поддержку @Gl_moderator",
+                    parse_mode="Markdown"
+                )
             except: pass
-            await callback.message.edit_text(f"{callback.message.text}\n\n**СТАТУС:** ✅ ВЫПОЛНЕНА")
+            await callback.message.edit_text(f"{callback.message.text}\n\n**СТАТУС:** ✅ ПРИНЯТА")
         elif action == "reject":
             await conn.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = $1", wd_id)
             await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", amount, user_id)
-            try: await bot.send_message(user_id, f"❌ Вывод **{amount} GRAM** отклонен.", parse_mode="Markdown")
+            try:
+                await bot.send_message(
+                    user_id,
+                    f"❌ Ваша заявка на вывод **{amount} GRAM** отклонена.\n"
+                    f"Средства возвращены на баланс.",
+                    parse_mode="Markdown"
+                )
             except: pass
             await callback.message.edit_text(f"{callback.message.text}\n\n**СТАТУС:** ❌ ОТКЛОНЕНА")
     await callback.answer()
@@ -1410,6 +1630,8 @@ async def main():
     app.router.add_post('/api/ref/claim', api_ref_claim)
     app.router.add_post('/api/daily/info', api_daily_info)
     app.router.add_post('/api/daily/claim', api_daily_claim)
+    app.router.add_post('/api/level/info', api_level_info)
+    app.router.add_post('/api/level/upgrade', api_level_upgrade)
     app.router.add_post('/api/mines/start', api_mines_start)
     app.router.add_post('/api/mines/click', api_mines_click)
     app.router.add_post('/api/mines/cashout', api_mines_cashout)
