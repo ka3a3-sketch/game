@@ -21,7 +21,6 @@ from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from aiogram.types import MenuButtonWebApp, WebAppInfo
 
-# ==== ЛОГИРОВАНИЕ СНАЧАЛА ====
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s | %(levelname)s | %(message)s",
@@ -83,8 +82,8 @@ MSK_TZ = timezone(timedelta(hours=3))
 LEVEL_COST = 0.15
 LEVEL1_REQ_DEPOSIT = 2.0
 LEVEL1_REQ_WAGERED = 5.0
-LEVEL1_REQ_REFS = 1
-LEVEL1_REQ_REF_DEPOSIT = 0.1
+LEVEL1_REQ_REFS = 0           # ← рефералы больше не нужны для L2
+LEVEL1_REQ_REF_DEPOSIT = 0.0  # ←
 LEVEL2_REQ_DEPOSIT = 10.0
 LEVEL2_REQ_WAGERED = 25.0
 LEVEL2_REQ_REFS = 5
@@ -95,7 +94,6 @@ WITHDRAW_MIN = 1.0
 
 
 async def _safe_migrate(conn, sql, name):
-    """Выполняет миграцию, не падает при ошибке."""
     try:
         await conn.execute(sql)
         logging.info(f"[MIGRATION] {name}: OK")
@@ -113,7 +111,6 @@ async def init_db():
         return
 
     async with db_pool.acquire() as conn:
-        # ==== КРИТИЧНЫЕ ТАБЛИЦЫ ====
         await _safe_migrate(conn, """
             CREATE TABLE IF NOT EXISTS users (
                 user_id BIGINT PRIMARY KEY,
@@ -183,7 +180,6 @@ async def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """, "CREATE deposits")
-        # Для идемпотентности по boc_hash (boc_hash — отдельная колонка, чтобы одна строка = один депозит)
         await _safe_migrate(conn, "ALTER TABLE deposits ADD COLUMN IF NOT EXISTS boc_hash TEXT", "ADD deposits.boc_hash")
         await _safe_migrate(conn, "CREATE INDEX IF NOT EXISTS deposits_boc_hash_idx ON deposits(boc_hash)", "INDEX deposits.boc_hash")
 
@@ -600,7 +596,6 @@ async def api_deposit(request):
         if bonus_pct > 0:
             await conn.execute("UPDATE users SET deposit_bonus_pct = 0 WHERE user_id = $1", user_id)
 
-    # РЕФЕРАЛЬНАЯ НАГРАДА
     try:
         async with db_pool.acquire() as conn:
             referrer_id = await conn.fetchval("SELECT referrer_id FROM users WHERE user_id = $1", user_id)
@@ -897,12 +892,12 @@ async def api_level_info(request):
         result["next_level"] = 2
         result["req_deposit"] = LEVEL1_REQ_DEPOSIT
         result["req_wagered"] = LEVEL1_REQ_WAGERED
-        result["req_refs"] = LEVEL1_REQ_REFS
-        result["req_refs_deposit"] = LEVEL1_REQ_REF_DEPOSIT
+        if LEVEL1_REQ_REFS > 0:
+            result["req_refs"] = LEVEL1_REQ_REFS
+            result["req_refs_deposit"] = LEVEL1_REQ_REF_DEPOSIT
         result["can_upgrade"] = (
             total_deposited >= LEVEL1_REQ_DEPOSIT
             and total_wagered >= LEVEL1_REQ_WAGERED
-            and refs_with_deposit >= LEVEL1_REQ_REFS
         )
     elif level == 2:
         result["next_level"] = 3
@@ -943,20 +938,11 @@ async def api_level_upgrade(request):
         balance = float(user["balance"] or 0)
 
         try:
-            refs_with_deposit = await conn.fetchval("""
-                SELECT COUNT(*) FROM users u
-                WHERE u.referrer_id = $1
-                AND (SELECT COALESCE(SUM(amount), 0) FROM deposits WHERE user_id = u.user_id) >= $2
-            """, user_id, LEVEL1_REQ_REF_DEPOSIT)
-        except Exception:
-            refs_with_deposit = 0
-        try:
             refs_all = await conn.fetchval(
                 "SELECT COUNT(*) FROM users WHERE referrer_id = $1", user_id
             )
         except Exception:
             refs_all = 0
-        refs_with_deposit = int(refs_with_deposit or 0)
         refs_all = int(refs_all or 0)
 
         ok = False
@@ -964,7 +950,6 @@ async def api_level_upgrade(request):
             ok = (
                 total_deposited >= LEVEL1_REQ_DEPOSIT
                 and total_wagered >= LEVEL1_REQ_WAGERED
-                and refs_with_deposit >= LEVEL1_REQ_REFS
             )
         elif level == 2:
             ok = (
@@ -1811,7 +1796,6 @@ async def main():
         await site.start()
         logging.info(f"[MAIN] ✅ API Server LISTENING on {WEB_SERVER_HOST}:{WEB_SERVER_PORT}")
 
-        # Healthcheck — попробовать сам себя (в логах увидим, что сервер точно отвечает)
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.get(f"http://127.0.0.1:{WEB_SERVER_PORT}/api/health", timeout=aiohttp.ClientTimeout(total=5)) as resp:
@@ -1834,7 +1818,6 @@ async def main():
             await dp.start_polling(bot)
         else:
             logging.error("[MAIN] bot is None — polling skipped")
-            # Держим сервер живым
             while True:
                 await asyncio.sleep(3600)
 
