@@ -59,6 +59,7 @@ db_pool = None
 
 active_mines_games = {}
 active_reis = {}
+active_crash_games = {}
 STALE_SECONDS = 600
 SELL_RATE = 0.90
 
@@ -1581,6 +1582,105 @@ async def api_reis_play(request):
     })
 
 
+# ===== CRASH (V.ESCAPE) =====
+def generate_crash_point():
+    """Генерирует crash point. Матчит клиентскую формулу."""
+    S1 = 0.96
+    P2 = 0.33
+    QQ = 1.3
+    MM = S1 / P2 - 1
+    u = random.random()
+    if u >= S1:
+        return 1.0
+    X = 1 + ((S1 / u - 1) / MM) ** (1 / QQ)
+    return max(1.0, min(1000.0, math.floor(X * 100) / 100))
+
+
+async def api_crash_start(request):
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+    now = time.time()
+
+    # Очистка старых игр
+    for uid in list(active_crash_games.keys()):
+        if now - active_crash_games[uid].get("ts", 0) > STALE_SECONDS:
+            del active_crash_games[uid]
+    if user_id in active_crash_games:
+        del active_crash_games[user_id]
+
+    data = await request.json()
+    bet = float(data.get("bet", 0.1))
+    is_demo = bool(data.get("is_demo", False))
+    if bet < 0.1 or bet > 3:
+        return web.json_response({"error": "Ставка должна быть 0.1–3 GRAM"}, status=400)
+
+    db_user = await get_user(user_id)
+    if (db_user["demo_balance"] if is_demo else db_user["balance"]) < bet:
+        return web.json_response({"error": "Insufficient funds"}, status=400)
+
+    new_bal = await deduct_bet(user_id, bet, is_demo)
+    crash = generate_crash_point()
+    game_id = secrets.token_hex(8)
+    active_crash_games[user_id] = {
+        "game_id": game_id, "crash": crash, "bet": bet,
+        "is_demo": is_demo, "ts": now,
+    }
+    return web.json_response({
+        "status": "success", "game_id": game_id,
+        "crash": crash, "new_balance": new_bal,
+    })
+
+
+async def api_crash_cashout(request):
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+
+    data = await request.json()
+    game_id = str(data.get("game_id", ""))
+    claimed = float(data.get("multiplier", 1.0))
+
+    if user_id not in active_crash_games:
+        return web.json_response({"error": "No active game"}, status=400)
+    game = active_crash_games[user_id]
+    if game["game_id"] != game_id:
+        return web.json_response({"error": "Game expired"}, status=400)
+
+    elapsed = time.time() - game["ts"]
+    if elapsed > STALE_SECONDS:
+        del active_crash_games[user_id]
+        return web.json_response({"error": "Game expired"}, status=400)
+
+    crash = game["crash"]
+    bet = game["bet"]
+    is_demo = game["is_demo"]
+
+    # Клиентская формула: x = exp(0.11 * t / 60)
+    # Реально могло быть достигнуто x_actual = exp(0.11 * elapsed)
+    # Разрешаем с запасом (клиент мог нажать "забрать" чуть позже, чем реально выросло)
+    actual_x = math.exp(0.11 * elapsed)
+    max_allowed = min(crash, actual_x * 1.3)
+
+    if claimed < 1.0 or claimed > max_allowed:
+        del active_crash_games[user_id]
+        db_user = await get_user(user_id)
+        return web.json_response({
+            "status": "crashed", "is_win": False,
+            "crash": crash, "win_amount": 0,
+            "new_balance": db_user["demo_balance"] if is_demo else db_user["balance"],
+        })
+
+    win_amount = round(bet * claimed, 2)
+    new_bal = await update_balance(user_id, win_amount, is_demo)
+    del active_crash_games[user_id]
+    return web.json_response({
+        "status": "success", "is_win": True,
+        "multiplier": claimed, "crash": crash,
+        "win_amount": win_amount, "new_balance": new_bal,
+    })
+
+
 async def api_giftwheel_prices(request):
     async with db_pool.acquire() as conn:
         rows = await conn.fetch("SELECT slug, name, price FROM gift_prices ORDER BY price ASC")
@@ -1808,7 +1908,6 @@ async def api_cow_cash(request):
 async def inline_query_handler(query: types.InlineQuery):
     text = query.query.strip()
     parts = text.split()
-
     user_id = query.from_user.id
     await get_user(user_id)
 
@@ -2306,6 +2405,8 @@ async def main():
         app.router.add_post('/api/escape/play', api_escape_play)
         app.router.add_post('/api/reis/bet', api_reis_bet)
         app.router.add_post('/api/reis/play', api_reis_play)
+        app.router.add_post('/api/crash/start', api_crash_start)
+        app.router.add_post('/api/crash/cashout', api_crash_cashout)
         app.router.add_post('/api/plinko/play', api_plinko_play)
         app.router.add_post('/api/cow/start', api_cow_start)
         app.router.add_post('/api/cow/step', api_cow_step)
