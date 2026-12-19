@@ -81,7 +81,6 @@ LEVEL2_WEEKLY_LIMIT = 5.0
 LEVEL3_WEEKLY_LIMIT = 15.0
 WITHDRAW_MIN = 1.0
 
-# ЧЕКИ
 CHECK_MIN = 0.2
 CHECK_MAX = 10.0
 CHECK_MAX_ACTIVATIONS = 100
@@ -264,7 +263,6 @@ async def init_db():
             )
         """, "CREATE daily_bonus_claims")
 
-        # ===== ЧЕКИ =====
         await _safe_migrate(conn, """
             CREATE TABLE IF NOT EXISTS checks (
                 id SERIAL PRIMARY KEY,
@@ -453,7 +451,6 @@ async def price_updater_loop():
         await asyncio.sleep(2 * 60 * 60)
 
 
-# ==== ФОНОВАЯ ЗАДАЧА: ИСТЕЧЕНИЕ ЧЕКОВ ====
 async def check_expiration_loop():
     while True:
         try:
@@ -484,7 +481,6 @@ async def check_expiration_loop():
         await asyncio.sleep(300)
 
 
-# ==== API: БАЗОВОЕ ====
 async def api_health(request):
     return web.json_response({"status": "ok", "ts": time.time()})
 
@@ -506,7 +502,6 @@ async def api_get_balance(request):
     return web.json_response(result)
 
 
-# ===== ДЕПОЗИТ =====
 def _get_root_cell(res):
     try:
         from pytoniq_core import Cell as _Cell
@@ -767,7 +762,6 @@ async def api_withdraw(request):
     return web.json_response({"status": "success", "new_balance": new_bal, "withdraw_id": withdraw_id})
 
 
-# ===== РЕФЕРАЛЫ =====
 async def api_ref_info(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -819,7 +813,6 @@ async def api_ref_claim(request):
     })
 
 
-# ===== ЕЖЕДНЕВНЫЙ БОНУС =====
 async def api_daily_info(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -878,7 +871,6 @@ async def api_daily_claim(request):
     return web.json_response({"status": "success", "amount": DAILY_AMOUNT, "new_balance": new_bal})
 
 
-# ===== УРОВНИ =====
 async def api_level_info(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -1003,7 +995,6 @@ async def api_level_upgrade(request):
     return web.json_response({"status": "success", "new_level": new_level})
 
 
-# ===== ПРОМОКОДЫ =====
 async def api_promo_activate(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -1067,7 +1058,6 @@ async def api_promo_activate(request):
         })
 
 
-# ===== ЗАДАНИЯ =====
 async def api_tasks_list(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -1167,7 +1157,6 @@ async def api_tasks_claim(request):
     return web.json_response({"status": "success", "reward": reward, "new_balance": new_bal})
 
 
-# ===== ЧЕКИ: API =====
 async def api_checks_create(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -1225,14 +1214,12 @@ async def api_checks_create(request):
                 continue
 
         if not row:
-            # вернуть деньги
             await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", total, user_id)
             return web.json_response({"error": "Не удалось создать чек, попробуйте снова"}, status=400)
 
         check_id = row['id']
         token = row['token']
 
-    # Уведомление создателю
     try:
         await bot.send_message(
             user_id,
@@ -1438,7 +1425,6 @@ async def api_checks_activate(request):
 
         new_remaining = int(check['remaining_activations']) - 1
 
-    # Уведомление активатору
     try:
         await bot.send_message(
             user_id,
@@ -1447,7 +1433,6 @@ async def api_checks_activate(request):
         )
     except: pass
 
-    # Уведомление создателю
     try:
         uname = user_data.get('username')
         who = f"@{uname}" if uname else (user_data.get('first_name') or f"ID {user_id}")
@@ -1467,7 +1452,6 @@ async def api_checks_activate(request):
     })
 
 
-# --- ИГРЫ (без изменений) ---
 async def api_mines_start(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
@@ -1826,7 +1810,7 @@ async def inline_query_handler(query: types.InlineQuery):
     parts = text.split()
 
     user_id = query.from_user.id
-    await get_user(user_id)  # ensure exists
+    await get_user(user_id)
 
     if len(parts) < 1:
         result = InlineQueryResultArticle(
@@ -1855,6 +1839,7 @@ async def inline_query_handler(query: types.InlineQuery):
         await query.answer([result], cache_time=0, is_personal=True)
         return
 
+    error_msg = None
     if amount < CHECK_MIN:
         error_msg = f"Минимум {CHECK_MIN} GRAM"
     elif amount > CHECK_MAX:
@@ -1863,8 +1848,6 @@ async def inline_query_handler(query: types.InlineQuery):
         error_msg = "Минимум 1 активация"
     elif activations > CHECK_MAX_ACTIVATIONS:
         error_msg = f"Максимум {CHECK_MAX_ACTIVATIONS} активаций"
-    else:
-        error_msg = None
 
     if error_msg:
         result = InlineQueryResultArticle(
@@ -1899,7 +1882,6 @@ async def inline_query_handler(query: types.InlineQuery):
         await query.answer([result], cache_time=0, is_personal=True)
         return
 
-    # Превью
     result = InlineQueryResultArticle(
         id=f"c_{amount:.4f}_{activations}",
         title=f"🎁 Чек на {amount} GRAM × {activations}",
@@ -1908,7 +1890,7 @@ async def inline_query_handler(query: types.InlineQuery):
             message_text=f"🎁 Чек на {amount} GRAM × {activations} активаций\n\nСоздаётся..."
         ),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[[
-            InlineKeyboardButton(text="⏳", callback_data="noop")
+            InlineKeyboardButton(text="⏳ Создаём...", callback_data="noop")
         ]])
     )
     await query.answer([result], cache_time=0, is_personal=True)
@@ -1916,20 +1898,46 @@ async def inline_query_handler(query: types.InlineQuery):
 
 @dp.chosen_inline_result()
 async def chosen_inline_handler(chosen: types.ChosenInlineResult):
+    logging.info(f"[CHOSEN_INLINE] fired: result_id={chosen.result_id} user={chosen.from_user.id} inline_msg_id={chosen.inline_message_id}")
+
     if not chosen.result_id.startswith("c_"):
+        logging.info(f"[CHOSEN_INLINE] skip (not c_)")
         return
     parts = chosen.result_id.split("_")
     if len(parts) != 3:
+        logging.warning(f"[CHOSEN_INLINE] bad result_id parts={parts}")
         return
-
     try:
         amount = float(parts[1])
         activations = int(parts[2])
-    except Exception:
+    except Exception as e:
+        logging.error(f"[CHOSEN_INLINE] parse error: {e}")
         return
 
     user_id = chosen.from_user.id
     total = amount * activations
+
+    async def _edit(text, kb=None):
+        if not chosen.inline_message_id:
+            logging.warning("[CHOSEN_INLINE] no inline_message_id, skip edit")
+            return
+        try:
+            await bot.edit_message_text(
+                text=text,
+                inline_message_id=chosen.inline_message_id,
+                reply_markup=kb
+            )
+        except Exception as e:
+            logging.error(f"[CHOSEN_INLINE] edit failed: {e}")
+            try:
+                await asyncio.sleep(1)
+                await bot.edit_message_text(
+                    text=text,
+                    inline_message_id=chosen.inline_message_id,
+                    reply_markup=kb
+                )
+            except Exception as e2:
+                logging.error(f"[CHOSEN_INLINE] edit retry failed: {e2}")
 
     token = None
     check_id = None
@@ -1937,17 +1945,15 @@ async def chosen_inline_handler(chosen: types.ChosenInlineResult):
     try:
         async with db_pool.acquire() as conn:
             user = await conn.fetchrow("SELECT balance, level FROM users WHERE user_id = $1", user_id)
-            if not user or int(user['level'] or 1) < 2:
+            if not user:
+                await _edit("❌ Пользователь не найден")
+                return
+            level = int(user['level'] or 1)
+            if level < 2:
+                await _edit("🔒 Чеки доступны со 2 уровня")
                 return
             if float(user['balance'] or 0) < total:
-                # недостаточно — попробуем показать ошибку
-                if chosen.inline_message_id:
-                    try:
-                        await bot.edit_message_text(
-                            text="❌ Недостаточно средств",
-                            inline_message_id=chosen.inline_message_id
-                        )
-                    except: pass
+                await _edit(f"❌ Недостаточно средств (нужно {total:.2f} GRAM)")
                 return
 
             result = await conn.execute(
@@ -1955,6 +1961,7 @@ async def chosen_inline_handler(chosen: types.ChosenInlineResult):
                 total, user_id
             )
             if result == "UPDATE 0":
+                await _edit("❌ Недостаточно средств")
                 return
 
             expires_at = datetime.now() + timedelta(hours=CHECK_TTL_HOURS)
@@ -1974,35 +1981,32 @@ async def chosen_inline_handler(chosen: types.ChosenInlineResult):
 
             if not row:
                 await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", total, user_id)
+                await _edit("❌ Ошибка создания чека, попробуйте снова")
                 return
 
             check_id = row['id']
             token = row['token']
-
     except Exception as e:
-        logging.error(f"[CHOSEN_INLINE] DB error: {e}")
+        logging.error(f"[CHOSEN_INLINE] DB error: {e}", exc_info=True)
+        await _edit("❌ Ошибка создания чека")
         return
 
-    # Редактируем сообщение — добавляем кнопку активации
-    if chosen.inline_message_id and token:
-        try:
-            kb = InlineKeyboardMarkup(inline_keyboard=[[
-                InlineKeyboardButton(
-                    text=f"🚀 Активировать · {amount} GRAM",
-                    url=f"https://t.me/{BOT_USERNAME}?start=check_{token}"
-                )
-            ]])
-            uname = chosen.from_user.username
-            sender = f"@{uname}" if uname else (chosen.from_user.first_name or "user")
-            await bot.edit_message_text(
-                text=f"🎁 Чек на {amount} GRAM · {activations} активаций\n\nОтправил {sender}",
-                inline_message_id=chosen.inline_message_id,
-                reply_markup=kb
+    try:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(
+                text=f"🚀 Активировать · {amount} GRAM",
+                url=f"https://t.me/{BOT_USERNAME}?start=check_{token}"
             )
-        except Exception as e:
-            logging.error(f"[CHOSEN_INLINE] edit_message_text failed: {e}")
+        ]])
+        uname = chosen.from_user.username
+        sender = f"@{uname}" if uname else (chosen.from_user.first_name or "user")
+        await _edit(
+            f"🎁 Чек на {amount} GRAM · {activations} активаций\n\nОтправил {sender}",
+            kb
+        )
+    except Exception as e:
+        logging.error(f"[CHOSEN_INLINE] edit outer failed: {e}", exc_info=True)
 
-    # Уведомление создателю
     try:
         await bot.send_message(
             user_id,
@@ -2012,10 +2016,10 @@ async def chosen_inline_handler(chosen: types.ChosenInlineResult):
             f"Действует 24 часа",
             parse_mode="Markdown"
         )
-    except: pass
+    except Exception as e:
+        logging.error(f"[CHOSEN_INLINE] notify failed: {e}")
 
 
-# ===== БОТ ХЭНДЛЕРЫ =====
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
@@ -2024,7 +2028,6 @@ async def cmd_start(message: types.Message):
 
     parts = (message.text or "").split()
 
-    # ==== ЧЕК: ?start=check_<token> ====
     if len(parts) > 1 and parts[1].startswith("check_"):
         token = parts[1].replace("check_", "")
         web_app_url = f"{GAME_URL}?check={token}"
@@ -2036,7 +2039,6 @@ async def cmd_start(message: types.Message):
         )
         return
 
-    # ==== РЕФЕРАЛ: ?start=ref_<uid> ====
     if len(parts) > 1 and parts[1].startswith("ref_"):
         try:
             ref_uid = int(parts[1].replace("ref_", ""))
@@ -2332,7 +2334,14 @@ async def main():
             logging.error(f"[MAIN] menu button failed: {e}")
 
         logging.info("[MAIN] ✅ starting polling...")
-        await dp.start_polling(bot)
+        try:
+            allowed = dp.resolve_used_update_types()
+            logging.info(f"[MAIN] allowed_updates: {allowed}")
+        except Exception as e:
+            logging.warning(f"[MAIN] resolve_used_update_types failed: {e}")
+            allowed = ["message", "callback_query", "inline_query", "chosen_inline_result"]
+
+        await dp.start_polling(bot, allowed_updates=allowed)
 
     except Exception as e:
         logging.error(f"[MAIN] ❌ FATAL: {e}", exc_info=True)
