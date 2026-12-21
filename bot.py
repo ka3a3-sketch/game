@@ -31,16 +31,15 @@ logging.info("=" * 60)
 logging.info("[BOOT] script starting")
 logging.info("=" * 60)
 
-TOKEN = os.getenv("BOT_TOKEN", "9015659427:AAEHv6oruPJswEq_q4_F0999F_ixYtIz538")
-ADMIN_TELEGRAM_ID = int(os.getenv("ADMIN_ID", "8340826085"))
-GAME_URL = "https://ka3a3-sketch.github.io/arcade-hub/"
-BOT_USERNAME = "StarsPulserbot"
-DATABASE_URL = os.getenv("DATABASE_URL", "postgresql://neondb_owner:npg_YbPVS6EjgN7o@ep-gentle-mud-zafdlrmz-pooler.c-2.eu-west-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require")
-
-TONAPI_KEY = os.getenv("TONAPI_KEY", "AHCOM33VOAGGTXYAAAAGLX3HWBIJR665ADOMOZ2PDNFABGJY23WUJF27LB24RDZVNOARSTQ")
+TOKEN = os.environ["BOT_TOKEN"]
+ADMIN_TELEGRAM_ID = int(os.environ.get("ADMIN_ID", "8340826085"))
+GAME_URL = os.environ.get("GAME_URL", "https://ka3a3-sketch.github.io/arcade-hub/")
+BOT_USERNAME = os.environ.get("BOT_USERNAME", "StarsPulserbot")
+DATABASE_URL = os.environ["DATABASE_URL"]
+TONAPI_KEY = os.environ["TONAPI_KEY"]
 TONAPI_BASE = "https://tonapi.io/v2"
 
-MERCHANT_WALLET_USER = "UQBDFjzLt03Y8uPDwLwQF7y_3DQI0hLA6-iV8srfE31_MweH"
+MERCHANT_WALLET_USER = os.environ.get("MERCHANT_WALLET_USER", "UQBDFjzLt03Y8uPDwLwQF7y_3DQI0hLA6-iV8srfE31_MweH")
 try:
     from pytoniq_core import Address, Cell
     MERCHANT_WALLET_RAW = Address(MERCHANT_WALLET_USER).to_str(is_user_friendly=False)
@@ -86,6 +85,104 @@ CHECK_MIN = 0.2
 CHECK_MAX = 10.0
 CHECK_MAX_ACTIVATIONS = 100
 CHECK_TTL_HOURS = 24
+
+# ===== DICE =====
+DICE_EDGE = 0.94
+DICE_LADDER_STEP = 1.88
+DICE_SAFE_CHANCE = 0.01
+DICE_EXACT_MULT = 5.60
+
+# ===== RATE LIMIT =====
+RATE_LIMITS = {}  # (user_id, endpoint) -> [timestamps]
+
+def check_rate_limit(user_id, endpoint, max_calls=30, window=60):
+    key = (int(user_id), endpoint)
+    now = time.time()
+    calls = RATE_LIMITS.setdefault(key, [])
+    calls = [t for t in calls if now - t < window]
+    RATE_LIMITS[key] = calls
+    if len(calls) >= max_calls:
+        return False
+    calls.append(now)
+    return True
+
+# ===== SETTINGS CACHE =====
+_settings_cache = {"ts": 0, "data": {}}
+
+async def get_settings():
+    """Возвращает dict настроек из БД (кэш 10 сек)."""
+    global _settings_cache
+    if time.time() - _settings_cache["ts"] < 10:
+        return _settings_cache["data"]
+    try:
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch("SELECT key, value FROM settings")
+        data = {r["key"]: r["value"] for r in rows}
+        _settings_cache = {"ts": time.time(), "data": data}
+        return data
+    except Exception:
+        return _settings_cache["data"]
+
+async def set_setting(key, value):
+    global _settings_cache
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute("""
+                INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, NOW())
+                ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
+            """, key, json.dumps(value))
+        _settings_cache["ts"] = 0
+        return True
+    except Exception as e:
+        logging.error(f"[SETTINGS] set failed: {e}")
+        return False
+
+async def is_maintenance():
+    s = await get_settings()
+    return bool(s.get("maintenance", False))
+
+async def is_withdraw_disabled():
+    s = await get_settings()
+    return bool(s.get("withdraw_disabled", False))
+
+async def is_game_disabled(game_name):
+    s = await get_settings()
+    g = s.get("games_disabled", {})
+    if isinstance(g, dict):
+        return bool(g.get(game_name, False))
+    return False
+
+async def get_user_restrictions(user_id):
+    """Возвращает set активных ограничений (без истёкших)."""
+    try:
+        async with db_pool.acquire() as conn:
+            rows = await conn.fetch("""
+                SELECT restriction FROM user_restrictions
+                WHERE user_id = $1 AND (until IS NULL OR until > NOW())
+            """, user_id)
+        return set(r["restriction"] for r in rows)
+    except Exception:
+        return set()
+
+async def has_restriction(user_id, restriction):
+    if await is_maintenance():
+        return True
+    if restriction == "withdraw" and await is_withdraw_disabled():
+        return True
+    if restriction in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow", "games"):
+        if restriction == "games":
+            for g in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow"):
+                if await is_game_disabled(g):
+                    return True
+            # если есть персональный запрет на "games"
+            restr = await get_user_restrictions(user_id)
+            return "games" in restr
+        if await is_game_disabled(restriction):
+            return True
+        restr = await get_user_restrictions(user_id)
+        return restriction in restr or "games" in restr
+    restr = await get_user_restrictions(user_id)
+    return restriction in restr
 
 
 async def _safe_migrate(conn, sql, name):
@@ -291,6 +388,43 @@ async def init_db():
             )
         """, "CREATE check_activations")
 
+        # ===== DICE LADDERS =====
+        await _safe_migrate(conn, """
+            CREATE TABLE IF NOT EXISTS dice_ladders (
+                user_id BIGINT PRIMARY KEY,
+                bet DOUBLE PRECISION NOT NULL,
+                mult DOUBLE PRECISION NOT NULL,
+                choice TEXT NOT NULL,
+                safe_used BOOLEAN DEFAULT FALSE,
+                round INT DEFAULT 0,
+                is_demo BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """, "CREATE dice_ladders")
+
+        # ===== SETTINGS =====
+        await _safe_migrate(conn, """
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value JSONB,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """, "CREATE settings")
+
+        # ===== USER RESTRICTIONS =====
+        await _safe_migrate(conn, """
+            CREATE TABLE IF NOT EXISTS user_restrictions (
+                user_id BIGINT NOT NULL,
+                restriction TEXT NOT NULL,
+                until TIMESTAMP,
+                reason TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                PRIMARY KEY (user_id, restriction)
+            )
+        """, "CREATE user_restrictions")
+
+        await _safe_migrate(conn, "CREATE INDEX IF NOT EXISTS user_restrictions_until_idx ON user_restrictions(until)", "INDEX user_restrictions.until")
+
     logging.info("[DB] init_db finished")
 
 
@@ -357,6 +491,11 @@ def validate_telegram_data(init_data: str) -> dict:
                 parsed_data[k] = unquote(v)
         if "hash" not in parsed_data: return None
         hash_received = parsed_data.pop("hash")
+
+        auth_date = int(parsed_data.get("auth_date", 0))
+        if auth_date == 0 or time.time() - auth_date > 86400:
+            return None
+
         data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed_data.items()))
         secret_key = hmac.new(b"WebAppData", TOKEN.encode(), hashlib.sha256).digest()
         hash_calculated = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
@@ -482,8 +621,19 @@ async def check_expiration_loop():
         await asyncio.sleep(300)
 
 
+# ===== MIDDLEWARE =====
+@web.middleware
+async def db_middleware(request, handler):
+    if db_pool is None and request.path != "/api/health":
+        return web.json_response({"error": "DB not ready"}, status=503)
+    if request.path != "/api/health" and await is_maintenance():
+        # Админские /api не блокируем, если когда-то появятся — сейчас просто всё
+        return web.json_response({"error": "Сервер на техобслуживании"}, status=503)
+    return await handler(request)
+
+
 async def api_health(request):
-    return web.json_response({"status": "ok", "ts": time.time()})
+    return web.json_response({"status": "ok", "ts": time.time(), "maintenance": await is_maintenance()})
 
 
 async def api_get_balance(request):
@@ -500,6 +650,15 @@ async def api_get_balance(request):
         logging.error(f"[api_get_balance] bonus fetch failed: {e}")
         result["deposit_bonus_pct"] = 0
     result["withdrawable"] = max(0.0, float(result["balance"]) - float(result["wager_needed"]))
+    # Статусы блокировок для UI
+    result["restrictions"] = {
+        "withdraw_blocked": await has_restriction(user_id, "withdraw"),
+        "games_blocked": await has_restriction(user_id, "games"),
+        "blocked_games": [
+            g for g in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow")
+            if await is_game_disabled(g) or await has_restriction(user_id, g)
+        ],
+    }
     return web.json_response(result)
 
 
@@ -541,7 +700,8 @@ def extract_boc_hash(boc_b64: str):
         return None
 
 
-async def find_deposit_in_tonapi(amount_ton: float):
+async def find_deposit_in_tonapi(amount_ton: float, user_id: int):
+    """Ищет свежую транзакцию на merchant с суммой ≈ amount_ton."""
     url = f"{TONAPI_BASE}/blockchain/accounts/{MERCHANT_WALLET_RAW}/transactions?limit=100"
     headers = {"Authorization": f"Bearer {TONAPI_KEY}"}
     try:
@@ -587,6 +747,10 @@ async def api_deposit(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+
+    if not check_rate_limit(user_id, "deposit", max_calls=20, window=60):
+        return web.json_response({"error": "Слишком много запросов, попробуйте позже"}, status=429)
+
     await save_user_profile(user_id, user_data)
     data = await request.json()
     boc = data.get("boc", "")
@@ -610,7 +774,7 @@ async def api_deposit(request):
 
     deposit_info = None
     for attempt in range(10):
-        deposit_info = await find_deposit_in_tonapi(amount_ton)
+        deposit_info = await find_deposit_in_tonapi(amount_ton, user_id)
         if deposit_info:
             break
         await asyncio.sleep(3)
@@ -679,6 +843,13 @@ async def api_withdraw(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+
+    if not check_rate_limit(user_id, "withdraw", max_calls=5, window=60):
+        return web.json_response({"error": "Слишком много запросов"}, status=429)
+
+    if await has_restriction(user_id, "withdraw"):
+        return web.json_response({"error": "Вывод средств временно заблокирован"}, status=403)
+
     data = await request.json()
     amount = float(data.get("amount", 0))
     wallet = data.get("wallet", "").strip()
@@ -688,53 +859,54 @@ async def api_withdraw(request):
         return web.json_response({"error": "Некорректный кошелек"}, status=400)
 
     async with db_pool.acquire() as conn:
-        user_row = await conn.fetchrow(
-            "SELECT balance, wager_needed, level FROM users WHERE user_id = $1", user_id
-        )
-        if not user_row:
-            return web.json_response({"error": "Пользователь не найден"}, status=400)
-        level = int(user_row["level"] or 1)
-        if level < 2:
-            return web.json_response({"error": "Вывод средств доступен со 2 уровня"}, status=400)
-        balance = float(user_row["balance"] or 0)
-        wager = float(user_row["wager_needed"] or 0)
-        available = balance - wager
-        if available < amount:
-            if wager > 0:
+        async with conn.transaction():
+            user_row = await conn.fetchrow(
+                "SELECT balance, wager_needed, level FROM users WHERE user_id = $1 FOR UPDATE", user_id
+            )
+            if not user_row:
+                return web.json_response({"error": "Пользователь не найден"}, status=400)
+            level = int(user_row["level"] or 1)
+            if level < 2:
+                return web.json_response({"error": "Вывод средств доступен со 2 уровня"}, status=400)
+            balance = float(user_row["balance"] or 0)
+            wager = float(user_row["wager_needed"] or 0)
+            available = balance - wager
+            if available < amount:
+                if wager > 0:
+                    return web.json_response({
+                        "error": f"Доступно к выводу: {max(0, available):.2f} GRAM. Нужно отыграть ещё {wager:.2f} GRAM"
+                    }, status=400)
+                return web.json_response({"error": "Недостаточно средств"}, status=400)
+
+            weekly_limit = LEVEL2_WEEKLY_LIMIT if level == 2 else LEVEL3_WEEKLY_LIMIT
+            week_ago = datetime.now() - timedelta(days=7)
+            try:
+                used_week = await conn.fetchval("""
+                    SELECT COALESCE(SUM(amount), 0) FROM withdrawals
+                    WHERE user_id = $1 AND status = 'completed' AND created_at >= $2
+                """, user_id, week_ago)
+            except Exception:
+                used_week = 0
+            used_week = float(used_week or 0)
+            if used_week + amount > weekly_limit:
+                remaining = max(0, weekly_limit - used_week)
                 return web.json_response({
-                    "error": f"Доступно к выводу: {max(0, available):.2f} GRAM. Нужно отыграть ещё {wager:.2f} GRAM"
+                    "error": f"Недельный лимит вывода: {weekly_limit:.0f} GRAM. Доступно ещё: {remaining:.2f} GRAM"
                 }, status=400)
-            return web.json_response({"error": "Недостаточно средств"}, status=400)
 
-        weekly_limit = LEVEL2_WEEKLY_LIMIT if level == 2 else LEVEL3_WEEKLY_LIMIT
-        week_ago = datetime.now() - timedelta(days=7)
-        try:
-            used_week = await conn.fetchval("""
-                SELECT COALESCE(SUM(amount), 0) FROM withdrawals
-                WHERE user_id = $1 AND status = 'completed' AND created_at >= $2
-            """, user_id, week_ago)
-        except Exception:
-            used_week = 0
-        used_week = float(used_week or 0)
-        if used_week + amount > weekly_limit:
-            remaining = max(0, weekly_limit - used_week)
-            return web.json_response({
-                "error": f"Недельный лимит вывода: {weekly_limit:.0f} GRAM. Доступно ещё: {remaining:.2f} GRAM"
-            }, status=400)
-
-        result = await conn.execute(
-            "UPDATE users SET balance = balance - $1 WHERE user_id = $2 AND balance >= $1",
-            amount, user_id
-        )
-        if result == "UPDATE 0":
-            return web.json_response({"error": "Недостаточно средств"}, status=400)
-        row = await conn.fetchrow(
-            "INSERT INTO withdrawals (user_id, amount, wallet) VALUES ($1, $2, $3) RETURNING id",
-            user_id, amount, wallet
-        )
-        withdraw_id = row['id']
-        row_bal = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", user_id)
-        new_bal = row_bal['balance']
+            result = await conn.execute(
+                "UPDATE users SET balance = balance - $1 WHERE user_id = $2 AND balance >= $1",
+                amount, user_id
+            )
+            if result == "UPDATE 0":
+                return web.json_response({"error": "Недостаточно средств"}, status=400)
+            row = await conn.fetchrow(
+                "INSERT INTO withdrawals (user_id, amount, wallet) VALUES ($1, $2, $3) RETURNING id",
+                user_id, amount, wallet
+            )
+            withdraw_id = row['id']
+            row_bal = await conn.fetchrow("SELECT balance FROM users WHERE user_id = $1", user_id)
+            new_bal = row_bal['balance']
 
     try:
         await bot.send_message(
@@ -795,7 +967,7 @@ async def api_ref_claim(request):
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
     async with db_pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT ref_balance FROM users WHERE user_id = $1", user_id)
+        row = await conn.fetchrow("SELECT ref_balance FROM users WHERE user_id = $1 FOR UPDATE", user_id)
         if not row:
             return web.json_response({"error": "Пользователь не найден"}, status=400)
         amount = float(row["ref_balance"] or 0)
@@ -1158,10 +1330,15 @@ async def api_tasks_claim(request):
     return web.json_response({"status": "success", "reward": reward, "new_balance": new_bal})
 
 
+# ===== CHECKS =====
 async def api_checks_create(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+
+    if not check_rate_limit(user_id, "check_create", max_calls=10, window=60):
+        return web.json_response({"error": "Слишком много запросов"}, status=429)
+
     await save_user_profile(user_id, user_data)
     try:
         data = await request.json()
@@ -1184,42 +1361,42 @@ async def api_checks_create(request):
     total = round(amount * activations, 4)
 
     async with db_pool.acquire() as conn:
-        user = await conn.fetchrow("SELECT balance, level FROM users WHERE user_id = $1", user_id)
-        if not user:
-            return web.json_response({"error": "Пользователь не найден"}, status=400)
-        if int(user['level'] or 1) < 2:
-            return web.json_response({"error": "Чеки доступны со 2 уровня"}, status=400)
-        if float(user['balance'] or 0) < total:
-            return web.json_response({"error": "Недостаточно средств"}, status=400)
+        async with conn.transaction():
+            user = await conn.fetchrow("SELECT balance, level FROM users WHERE user_id = $1 FOR UPDATE", user_id)
+            if not user:
+                return web.json_response({"error": "Пользователь не найден"}, status=400)
+            if int(user['level'] or 1) < 2:
+                return web.json_response({"error": "Чеки доступны со 2 уровня"}, status=400)
+            if float(user['balance'] or 0) < total:
+                return web.json_response({"error": "Недостаточно средств"}, status=400)
 
-        result = await conn.execute(
-            "UPDATE users SET balance = balance - $1 WHERE user_id = $2 AND balance >= $1",
-            total, user_id
-        )
-        if result == "UPDATE 0":
-            return web.json_response({"error": "Недостаточно средств"}, status=400)
+            result = await conn.execute(
+                "UPDATE users SET balance = balance - $1 WHERE user_id = $2 AND balance >= $1",
+                total, user_id
+            )
+            if result == "UPDATE 0":
+                return web.json_response({"error": "Недостаточно средств"}, status=400)
 
-        expires_at = datetime.now() + timedelta(hours=CHECK_TTL_HOURS)
+            expires_at = datetime.now() + timedelta(hours=CHECK_TTL_HOURS)
 
-        row = None
-        for _ in range(5):
-            token = secrets.token_urlsafe(8)
-            try:
-                row = await conn.fetchrow("""
-                    INSERT INTO checks (token, creator_id, amount_per_activation, total_activations,
-                                        remaining_activations, total_amount, expires_at)
-                    VALUES ($1, $2, $3, $4, $4, $5, $6) RETURNING id, token
-                """, token, user_id, amount, activations, total, expires_at)
-                break
-            except asyncpg.exceptions.UniqueViolationError:
-                continue
+            row = None
+            for _ in range(5):
+                token = secrets.token_urlsafe(10)
+                try:
+                    row = await conn.fetchrow("""
+                        INSERT INTO checks (token, creator_id, amount_per_activation, total_activations,
+                                            remaining_activations, total_amount, expires_at)
+                        VALUES ($1, $2, $3, $4, $4, $5, $6) RETURNING id, token
+                    """, token, user_id, amount, activations, total, expires_at)
+                    break
+                except asyncpg.exceptions.UniqueViolationError:
+                    continue
 
-        if not row:
-            await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", total, user_id)
-            return web.json_response({"error": "Не удалось создать чек, попробуйте снова"}, status=400)
+            if not row:
+                raise Exception("token generation failed")
 
-        check_id = row['id']
-        token = row['token']
+            check_id = row['id']
+            token = row['token']
 
     try:
         await bot.send_message(
@@ -1277,21 +1454,22 @@ async def api_checks_cancel(request):
         return web.json_response({"error": "Invalid params"}, status=400)
 
     async with db_pool.acquire() as conn:
-        check = await conn.fetchrow(
-            "SELECT * FROM checks WHERE id = $1 AND creator_id = $2 FOR UPDATE",
-            check_id, user_id
-        )
-        if not check:
-            return web.json_response({"error": "Чек не найден"}, status=400)
-        if check['status'] != 'active':
-            return web.json_response({"error": "Чек уже неактивен"}, status=400)
-        remaining = int(check['remaining_activations'] or 0)
-        if remaining <= 0:
-            return web.json_response({"error": "Нет неиспользованных активаций"}, status=400)
-        refund = round(remaining * float(check['amount_per_activation']), 4)
+        async with conn.transaction():
+            check = await conn.fetchrow(
+                "SELECT * FROM checks WHERE id = $1 AND creator_id = $2 FOR UPDATE",
+                check_id, user_id
+            )
+            if not check:
+                return web.json_response({"error": "Чек не найден"}, status=400)
+            if check['status'] != 'active':
+                return web.json_response({"error": "Чек уже неактивен"}, status=400)
+            remaining = int(check['remaining_activations'] or 0)
+            if remaining <= 0:
+                return web.json_response({"error": "Нет неиспользованных активаций"}, status=400)
+            refund = round(remaining * float(check['amount_per_activation']), 4)
 
-        await conn.execute("UPDATE checks SET status = 'cancelled', cancelled_at = NOW() WHERE id = $1", check_id)
-        await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", refund, user_id)
+            await conn.execute("UPDATE checks SET status = 'cancelled', cancelled_at = NOW() WHERE id = $1", check_id)
+            await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", refund, user_id)
 
     try:
         await bot.send_message(
@@ -1359,7 +1537,6 @@ async def api_checks_info(request):
         "remaining": remaining,
         "creator_name": check['first_name'],
         "creator_photo": check['photo_url'],
-        "creator_id": int(check['creator_uid']),
         "status": status,
         "is_expired": is_expired,
         "can_activate": can_activate,
@@ -1373,6 +1550,10 @@ async def api_checks_activate(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+
+    if not check_rate_limit(user_id, "check_activate", max_calls=20, window=60):
+        return web.json_response({"error": "Слишком много запросов"}, status=429)
+
     await save_user_profile(user_id, user_data)
     try:
         data = await request.json()
@@ -1384,47 +1565,48 @@ async def api_checks_activate(request):
         return web.json_response({"error": "Введите код чека"}, status=400)
 
     async with db_pool.acquire() as conn:
-        check = await conn.fetchrow("SELECT * FROM checks WHERE token = $1 FOR UPDATE", token)
-        if not check:
-            return web.json_response({"error": "Чек не найден"}, status=400)
-        if check['status'] != 'active':
-            return web.json_response({"error": "Чек неактивен"}, status=400)
-        if check['expires_at'].timestamp() < time.time():
-            return web.json_response({"error": "Чек истёк"}, status=400)
-        if int(check['creator_id']) == int(user_id):
-            return web.json_response({"error": "Нельзя активировать свой чек"}, status=400)
+        async with conn.transaction():
+            check = await conn.fetchrow("SELECT * FROM checks WHERE token = $1 FOR UPDATE", token)
+            if not check:
+                return web.json_response({"error": "Чек не найден"}, status=400)
+            if check['status'] != 'active':
+                return web.json_response({"error": "Чек неактивен"}, status=400)
+            if check['expires_at'].timestamp() < time.time():
+                return web.json_response({"error": "Чек истёк"}, status=400)
+            if int(check['creator_id']) == int(user_id):
+                return web.json_response({"error": "Нельзя активировать свой чек"}, status=400)
 
-        already = await conn.fetchval(
-            "SELECT 1 FROM check_activations WHERE check_id = $1 AND user_id = $2",
-            check['id'], user_id
-        )
-        if already:
-            return web.json_response({"error": "Вы уже активировали этот чек"}, status=400)
-
-        if int(check['remaining_activations'] or 0) <= 0:
-            return web.json_response({"error": "Все активации использованы"}, status=400)
-
-        upd = await conn.execute("""
-            UPDATE checks
-            SET remaining_activations = remaining_activations - 1,
-                status = CASE WHEN remaining_activations - 1 <= 0 THEN 'exhausted' ELSE status END
-            WHERE id = $1 AND remaining_activations > 0 AND status = 'active'
-        """, check['id'])
-        if upd == "UPDATE 0":
-            return web.json_response({"error": "Все активации использованы"}, status=400)
-
-        try:
-            await conn.execute(
-                "INSERT INTO check_activations (check_id, user_id, amount) VALUES ($1, $2, $3)",
-                check['id'], user_id, float(check['amount_per_activation'])
+            already = await conn.fetchval(
+                "SELECT 1 FROM check_activations WHERE check_id = $1 AND user_id = $2",
+                check['id'], user_id
             )
-        except Exception:
-            return web.json_response({"error": "Вы уже активировали этот чек"}, status=400)
+            if already:
+                return web.json_response({"error": "Вы уже активировали этот чек"}, status=400)
 
-        amount = float(check['amount_per_activation'])
-        await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", amount, user_id)
+            if int(check['remaining_activations'] or 0) <= 0:
+                return web.json_response({"error": "Все активации использованы"}, status=400)
 
-        new_remaining = int(check['remaining_activations']) - 1
+            upd = await conn.execute("""
+                UPDATE checks
+                SET remaining_activations = remaining_activations - 1,
+                    status = CASE WHEN remaining_activations - 1 <= 0 THEN 'exhausted' ELSE status END
+                WHERE id = $1 AND remaining_activations > 0 AND status = 'active'
+            """, check['id'])
+            if upd == "UPDATE 0":
+                return web.json_response({"error": "Все активации использованы"}, status=400)
+
+            try:
+                await conn.execute(
+                    "INSERT INTO check_activations (check_id, user_id, amount) VALUES ($1, $2, $3)",
+                    check['id'], user_id, float(check['amount_per_activation'])
+                )
+            except Exception:
+                return web.json_response({"error": "Вы уже активировали этот чек"}, status=400)
+
+            amount = float(check['amount_per_activation'])
+            await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", amount, user_id)
+
+            new_remaining = int(check['remaining_activations']) - 1
 
     try:
         await bot.send_message(
@@ -1453,10 +1635,13 @@ async def api_checks_activate(request):
     })
 
 
+# ===== GAMES =====
 async def api_mines_start(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+    if await has_restriction(user_id, "mines"):
+        return web.json_response({"error": "Игра временно недоступна"}, status=403)
     if user_id in active_mines_games: del active_mines_games[user_id]
     data = await request.json()
     bet, mines_count, is_demo = float(data.get("bet", 0.25)), int(data.get("mines", 3)), bool(data.get("is_demo", False))
@@ -1510,6 +1695,8 @@ async def api_upgrade_play_ice(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+    if await has_restriction(user_id, "upgrade"):
+        return web.json_response({"error": "Игра временно недоступна"}, status=403)
     data = await request.json()
     bet, chance, is_demo = float(data.get("bet", 0.25)), int(data.get("chance", 50)), bool(data.get("is_demo", False))
     db_user = await get_user(user_id)
@@ -1525,6 +1712,8 @@ async def api_escape_play(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+    if await has_restriction(user_id, "escape"):
+        return web.json_response({"error": "Игра временно недоступна"}, status=403)
     data = await request.json()
     bet, is_demo = float(data.get("bet", 0.25)), bool(data.get("is_demo", False))
     db_user = await get_user(user_id)
@@ -1541,6 +1730,8 @@ async def api_reis_bet(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+    if await has_restriction(user_id, "reis"):
+        return web.json_response({"error": "Игра временно недоступна"}, status=403)
     now = time.time()
     if user_id in active_reis:
         old = active_reis.pop(user_id)
@@ -1582,9 +1773,8 @@ async def api_reis_play(request):
     })
 
 
-# ===== CRASH (V.ESCAPE) =====
+# ===== CRASH (V.ESCAPE) — с фиксами безопасности =====
 def generate_crash_point():
-    """Генерирует crash point. Матчит клиентскую формулу."""
     S1 = 0.96
     P2 = 0.33
     QQ = 1.3
@@ -1600,14 +1790,26 @@ async def api_crash_start(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+    if await has_restriction(user_id, "crash"):
+        return web.json_response({"error": "Игра временно недоступна"}, status=403)
+
+    if not check_rate_limit(user_id, "crash_start", max_calls=30, window=60):
+        return web.json_response({"error": "Слишком много запросов"}, status=429)
+
     now = time.time()
 
-    # Очистка старых игр
+    # ✅ Возврат старой ставки, если игра перезаписывается
+    if user_id in active_crash_games:
+        old = active_crash_games.pop(user_id)
+        try:
+            await update_balance(user_id, old["bet"], old["is_demo"])
+        except Exception as e:
+            logging.error(f"[CRASH] refund failed: {e}")
+
+    # Очистка старых
     for uid in list(active_crash_games.keys()):
         if now - active_crash_games[uid].get("ts", 0) > STALE_SECONDS:
             del active_crash_games[uid]
-    if user_id in active_crash_games:
-        del active_crash_games[user_id]
 
     data = await request.json()
     bet = float(data.get("bet", 0.1))
@@ -1639,7 +1841,6 @@ async def api_crash_cashout(request):
 
     data = await request.json()
     game_id = str(data.get("game_id", ""))
-    claimed = float(data.get("multiplier", 1.0))
 
     if user_id not in active_crash_games:
         return web.json_response({"error": "No active game"}, status=400)
@@ -1656,13 +1857,11 @@ async def api_crash_cashout(request):
     bet = game["bet"]
     is_demo = game["is_demo"]
 
-    # Клиентская формула: x = exp(0.11 * t / 60)
-    # Реально могло быть достигнуто x_actual = exp(0.11 * elapsed)
-    # Разрешаем с запасом (клиент мог нажать "забрать" чуть позже, чем реально выросло)
+    # ✅ Считаем multiplier ТОЛЬКО на сервере
     actual_x = math.exp(0.11 * elapsed)
-    max_allowed = min(crash, actual_x * 1.3)
 
-    if claimed < 1.0 or claimed > max_allowed:
+    if actual_x >= crash:
+        # игра уже завершилась — клиент не успел забрать
         del active_crash_games[user_id]
         db_user = await get_user(user_id)
         return web.json_response({
@@ -1671,16 +1870,263 @@ async def api_crash_cashout(request):
             "new_balance": db_user["demo_balance"] if is_demo else db_user["balance"],
         })
 
-    win_amount = round(bet * claimed, 2)
+    multiplier = round(actual_x * 100) / 100
+    if multiplier < 1.0:
+        multiplier = 1.0
+
+    win_amount = round(bet * multiplier, 2)
     new_bal = await update_balance(user_id, win_amount, is_demo)
     del active_crash_games[user_id]
     return web.json_response({
         "status": "success", "is_win": True,
-        "multiplier": claimed, "crash": crash,
+        "multiplier": multiplier, "crash": crash,
         "win_amount": win_amount, "new_balance": new_bal,
     })
 
 
+# ===== DICE =====
+def dice_rand_100():
+    return random.random() * 100
+
+def dice_1to6():
+    return random.randint(1, 6)
+
+def dice_v1_stats(threshold):
+    threshold = max(0.01, min(99.99, threshold))
+    chance = (100.0 - threshold) / 100.0
+    if chance <= 0: chance = 0.0001
+    mult = DICE_EDGE / chance
+    return chance, mult
+
+def dice_check(n, choice, bet_type):
+    if bet_type in ("evenodd", "ladder"):
+        is_even = (n % 2 == 0)
+        return is_even if choice == "even" else not is_even
+    if bet_type == "half":
+        return (n <= 3) if choice == "low" else (n >= 4)
+    if bet_type == "exact":
+        return n == int(choice)
+    return False
+
+
+async def api_dice_play(request):
+    """V.1 (threshold) и V.2 (evenodd / half / exact)."""
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+
+    if await has_restriction(user_id, "dice"):
+        return web.json_response({"error": "Игра временно недоступна"}, status=403)
+
+    if not check_rate_limit(user_id, "dice_play", max_calls=60, window=60):
+        return web.json_response({"error": "Слишком много запросов"}, status=429)
+
+    data = await request.json()
+    mode = str(data.get("mode", "v1"))  # v1 | v2
+    bet = float(data.get("bet", 0))
+    is_demo = bool(data.get("is_demo", False))
+
+    if bet < 0.1 or bet > 100:
+        return web.json_response({"error": "Ставка должна быть 0.1–100 GRAM"}, status=400)
+
+    db_user = await get_user(user_id)
+    if (db_user["demo_balance"] if is_demo else db_user["balance"]) < bet:
+        return web.json_response({"error": "Insufficient funds"}, status=400)
+
+    if mode == "v1":
+        threshold = float(data.get("threshold", 59.44))
+        threshold = max(0.01, min(99.99, threshold))
+        chance, mult = dice_v1_stats(threshold)
+
+        await deduct_bet(user_id, bet, is_demo)
+        roll = dice_rand_100()
+        is_win = roll > threshold
+        payout = round(bet * mult, 2) if is_win else 0.0
+        new_bal = await update_balance(user_id, payout, is_demo)
+        return web.json_response({
+            "status": "success", "mode": "v1",
+            "roll": round(roll, 2), "threshold": threshold,
+            "is_win": is_win, "multiplier": round(mult, 2),
+            "payout": payout, "new_balance": new_bal,
+        })
+
+    elif mode == "v2":
+        bet_type = str(data.get("bet_type", "evenodd"))
+        value = data.get("value", "even")
+
+        if bet_type not in ("evenodd", "half", "exact"):
+            return web.json_response({"error": "Invalid bet_type"}, status=400)
+
+        if bet_type == "evenodd":
+            if value not in ("even", "odd"):
+                return web.json_response({"error": "Invalid value"}, status=400)
+            mult = 1.88
+        elif bet_type == "half":
+            if value not in ("low", "high"):
+                return web.json_response({"error": "Invalid value"}, status=400)
+            mult = 1.88
+        elif bet_type == "exact":
+            try:
+                value_int = int(value)
+            except Exception:
+                return web.json_response({"error": "Invalid value"}, status=400)
+            if value_int < 1 or value_int > 6:
+                return web.json_response({"error": "Invalid value"}, status=400)
+            value = str(value_int)
+            mult = DICE_EXACT_MULT
+
+        await deduct_bet(user_id, bet, is_demo)
+        n = dice_1to6()
+        is_win = dice_check(n, value, bet_type)
+        payout = round(bet * mult, 2) if is_win else 0.0
+        new_bal = await update_balance(user_id, payout, is_demo)
+        return web.json_response({
+            "status": "success", "mode": "v2",
+            "bet_type": bet_type, "value": value,
+            "dice": n, "is_win": is_win,
+            "multiplier": mult, "payout": payout,
+            "new_balance": new_bal,
+        })
+
+    return web.json_response({"error": "Invalid mode"}, status=400)
+
+
+async def api_dice_ladder_start(request):
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+
+    if await has_restriction(user_id, "dice"):
+        return web.json_response({"error": "Игра временно недоступна"}, status=403)
+
+    data = await request.json()
+    bet = float(data.get("bet", 0))
+    choice = str(data.get("choice", "even"))
+    is_demo = bool(data.get("is_demo", False))
+
+    if bet < 0.1 or bet > 100:
+        return web.json_response({"error": "Ставка должна быть 0.1–100 GRAM"}, status=400)
+    if choice not in ("even", "odd"):
+        return web.json_response({"error": "Invalid choice"}, status=400)
+
+    async with db_pool.acquire() as conn:
+        existing = await conn.fetchrow("SELECT * FROM dice_ladders WHERE user_id = $1 FOR UPDATE", user_id)
+        if existing:
+            # возврат старой ставки
+            await conn.execute("DELETE FROM dice_ladders WHERE user_id = $1", user_id)
+            try:
+                await update_balance(user_id, float(existing['bet']), bool(existing['is_demo']))
+            except: pass
+
+        db_user = await get_user(user_id)
+        if (db_user["demo_balance"] if is_demo else db_user["balance"]) < bet:
+            return web.json_response({"error": "Insufficient funds"}, status=400)
+
+        new_bal = await deduct_bet(user_id, bet, is_demo)
+        await conn.execute("""
+            INSERT INTO dice_ladders (user_id, bet, mult, choice, safe_used, round, is_demo)
+            VALUES ($1, $2, $3, $4, FALSE, 0, $5)
+        """, user_id, bet, DICE_LADDER_STEP, choice, is_demo)
+
+    return web.json_response({
+        "status": "success", "new_balance": new_bal,
+        "mult": DICE_LADDER_STEP, "bet": bet, "choice": choice,
+    })
+
+
+async def api_dice_ladder_step(request):
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+
+    if await has_restriction(user_id, "dice"):
+        return web.json_response({"error": "Игра временно недоступна"}, status=403)
+
+    if not check_rate_limit(user_id, "dice_ladder", max_calls=60, window=60):
+        return web.json_response({"error": "Слишком много запросов"}, status=429)
+
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            ladder = await conn.fetchrow("SELECT * FROM dice_ladders WHERE user_id = $1 FOR UPDATE", user_id)
+            if not ladder:
+                return web.json_response({"error": "Лестница не активна"}, status=400)
+
+            bet = float(ladder['bet'])
+            mult = float(ladder['mult'])
+            choice = ladder['choice']
+            safe_used = bool(ladder['safe_used'])
+            is_demo = bool(ladder['is_demo'])
+            round_num = int(ladder['round'])
+
+            n = dice_1to6()
+            is_win = dice_check(n, choice, "ladder")
+
+            if is_win:
+                current_payout = round(bet * mult / DICE_LADDER_STEP, 2)
+                new_mult = mult * DICE_LADDER_STEP
+                await conn.execute("""
+                    UPDATE dice_ladders SET mult = $1, round = round + 1 WHERE user_id = $2
+                """, new_mult, user_id)
+                return web.json_response({
+                    "status": "win", "dice": n,
+                    "mult": new_mult, "current_payout": current_payout,
+                    "round": round_num + 1,
+                })
+            else:
+                # Проигрыш — проверяем сейф
+                safe_triggered = False
+                if not safe_used:
+                    safe_triggered = random.random() < DICE_SAFE_CHANCE
+
+                if safe_triggered:
+                    new_mult = mult * DICE_LADDER_STEP
+                    await conn.execute("""
+                        UPDATE dice_ladders SET mult = $1, safe_used = TRUE, round = round + 1 WHERE user_id = $2
+                    """, new_mult, user_id)
+                    return web.json_response({
+                        "status": "safe", "dice": n,
+                        "mult": new_mult, "round": round_num + 1,
+                    })
+                else:
+                    # сгорела
+                    await conn.execute("DELETE FROM dice_ladders WHERE user_id = $1", user_id)
+                    db_user = await get_user(user_id)
+                    return web.json_response({
+                        "status": "lost", "dice": n,
+                        "lost": bet,
+                        "new_balance": db_user["demo_balance"] if is_demo else db_user["balance"],
+                    })
+
+
+async def api_dice_ladder_cashout(request):
+    user_data = validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
+    user_id = user_data.get("id")
+
+    async with db_pool.acquire() as conn:
+        async with conn.transaction():
+            ladder = await conn.fetchrow("SELECT * FROM dice_ladders WHERE user_id = $1 FOR UPDATE", user_id)
+            if not ladder:
+                return web.json_response({"error": "Лестница не активна"}, status=400)
+
+            bet = float(ladder['bet'])
+            mult = float(ladder['mult'])
+            is_demo = bool(ladder['is_demo'])
+            round_num = int(ladder['round'])
+
+            if round_num < 1:
+                return web.json_response({"error": "Сначала сделайте хотя бы 1 бросок"}, status=400)
+
+            payout = round(bet * mult / DICE_LADDER_STEP, 2)
+            await conn.execute("DELETE FROM dice_ladders WHERE user_id = $1", user_id)
+
+    new_bal = await update_balance(user_id, payout, is_demo)
+    return web.json_response({
+        "status": "success", "payout": payout, "new_balance": new_bal,
+    })
+
+
+# ===== GIFTWHEEL =====
 async def api_giftwheel_prices(request):
     async with db_pool.acquire() as conn:
         rows = await conn.fetch("SELECT slug, name, price FROM gift_prices ORDER BY price ASC")
@@ -1693,6 +2139,8 @@ async def api_giftwheel_play(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+    if await has_restriction(user_id, "upgrade"):
+        return web.json_response({"error": "Игра временно недоступна"}, status=403)
     data = await request.json()
     stake = float(data.get("stake", 0))
     price = float(data.get("price", 0))
@@ -1809,6 +2257,8 @@ async def api_plinko_play(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+    if await has_restriction(user_id, "plinko"):
+        return web.json_response({"error": "Игра временно недоступна"}, status=403)
     data = await request.json()
     try:
         bet = float(data.get("bet", 0))
@@ -1849,6 +2299,8 @@ async def api_cow_start(request):
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
+    if await has_restriction(user_id, "cow"):
+        return web.json_response({"error": "Игра временно недоступна"}, status=403)
     data = await request.json()
     try: bet = float(data.get("bet", 0))
     except Exception: return web.json_response({"error": "Invalid params"}, status=400)
@@ -2000,26 +2452,21 @@ async def chosen_inline_handler(chosen: types.ChosenInlineResult):
     logging.info(f"[CHOSEN_INLINE] fired: result_id={chosen.result_id} user={chosen.from_user.id} inline_msg_id={chosen.inline_message_id}")
 
     if not chosen.result_id.startswith("c_"):
-        logging.info(f"[CHOSEN_INLINE] skip (not c_)")
         return
     parts = chosen.result_id.split("_")
     if len(parts) != 3:
-        logging.warning(f"[CHOSEN_INLINE] bad result_id parts={parts}")
         return
     try:
         amount = float(parts[1])
         activations = int(parts[2])
-    except Exception as e:
-        logging.error(f"[CHOSEN_INLINE] parse error: {e}")
+    except Exception:
         return
 
     user_id = chosen.from_user.id
     total = amount * activations
 
     async def _edit(text, kb=None):
-        if not chosen.inline_message_id:
-            logging.warning("[CHOSEN_INLINE] no inline_message_id, skip edit")
-            return
+        if not chosen.inline_message_id: return
         try:
             await bot.edit_message_text(
                 text=text,
@@ -2043,48 +2490,47 @@ async def chosen_inline_handler(chosen: types.ChosenInlineResult):
 
     try:
         async with db_pool.acquire() as conn:
-            user = await conn.fetchrow("SELECT balance, level FROM users WHERE user_id = $1", user_id)
-            if not user:
-                await _edit("❌ Пользователь не найден")
-                return
-            level = int(user['level'] or 1)
-            if level < 2:
-                await _edit("🔒 Чеки доступны со 2 уровня")
-                return
-            if float(user['balance'] or 0) < total:
-                await _edit(f"❌ Недостаточно средств (нужно {total:.2f} GRAM)")
-                return
+            async with conn.transaction():
+                user = await conn.fetchrow("SELECT balance, level FROM users WHERE user_id = $1 FOR UPDATE", user_id)
+                if not user:
+                    await _edit("❌ Пользователь не найден")
+                    return
+                level = int(user['level'] or 1)
+                if level < 2:
+                    await _edit("🔒 Чеки доступны со 2 уровня")
+                    return
+                if float(user['balance'] or 0) < total:
+                    await _edit(f"❌ Недостаточно средств (нужно {total:.2f} GRAM)")
+                    return
 
-            result = await conn.execute(
-                "UPDATE users SET balance = balance - $1 WHERE user_id = $2 AND balance >= $1",
-                total, user_id
-            )
-            if result == "UPDATE 0":
-                await _edit("❌ Недостаточно средств")
-                return
+                result = await conn.execute(
+                    "UPDATE users SET balance = balance - $1 WHERE user_id = $2 AND balance >= $1",
+                    total, user_id
+                )
+                if result == "UPDATE 0":
+                    await _edit("❌ Недостаточно средств")
+                    return
 
-            expires_at = datetime.now() + timedelta(hours=CHECK_TTL_HOURS)
+                expires_at = datetime.now() + timedelta(hours=CHECK_TTL_HOURS)
 
-            row = None
-            for _ in range(5):
-                tok = secrets.token_urlsafe(8)
-                try:
-                    row = await conn.fetchrow("""
-                        INSERT INTO checks (token, creator_id, amount_per_activation, total_activations,
-                                            remaining_activations, total_amount, expires_at)
-                        VALUES ($1, $2, $3, $4, $4, $5, $6) RETURNING id, token
-                    """, tok, user_id, amount, activations, total, expires_at)
-                    break
-                except asyncpg.exceptions.UniqueViolationError:
-                    continue
+                row = None
+                for _ in range(5):
+                    tok = secrets.token_urlsafe(10)
+                    try:
+                        row = await conn.fetchrow("""
+                            INSERT INTO checks (token, creator_id, amount_per_activation, total_activations,
+                                                remaining_activations, total_amount, expires_at)
+                            VALUES ($1, $2, $3, $4, $4, $5, $6) RETURNING id, token
+                        """, tok, user_id, amount, activations, total, expires_at)
+                        break
+                    except asyncpg.exceptions.UniqueViolationError:
+                        continue
 
-            if not row:
-                await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", total, user_id)
-                await _edit("❌ Ошибка создания чека, попробуйте снова")
-                return
+                if not row:
+                    raise Exception("token gen failed")
 
-            check_id = row['id']
-            token = row['token']
+                check_id = row['id']
+                token = row['token']
     except Exception as e:
         logging.error(f"[CHOSEN_INLINE] DB error: {e}", exc_info=True)
         await _edit("❌ Ошибка создания чека")
@@ -2119,6 +2565,7 @@ async def chosen_inline_handler(chosen: types.ChosenInlineResult):
         logging.error(f"[CHOSEN_INLINE] notify failed: {e}")
 
 
+# ===== BOT COMMANDS =====
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
@@ -2323,6 +2770,264 @@ async def cmd_task_delete(message: types.Message):
         await message.answer(f"❌ Ошибка: {e}")
 
 
+# ===== ADMIN RESTRICTIONS =====
+GAMES_LIST = ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow")
+
+@dp.message(Command("admin"))
+async def cmd_admin_help(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    await message.answer(
+        "🛠 **Админ-команды**\n\n"
+        "**Блокировки игроков:**\n"
+        "`/ban_withdraw <user_id|all> [days] [reason]`\n"
+        "`/unban_withdraw <user_id|all>`\n"
+        "`/ban_game <game|all> <user_id|all> [days] [reason]`\n"
+        "`/unban_game <game|all> <user_id|all>`\n"
+        "`/ban_user <user_id> [days] [reason]` — всё сразу\n"
+        "`/unban_user <user_id>`\n"
+        "`/restrictions <user_id>` — показать ограничения\n\n"
+        "**Глобально:**\n"
+        "`/maintenance on|off`\n"
+        "`/settings` — показать настройки\n\n"
+        "**Игры:** " + ", ".join(GAMES_LIST),
+        parse_mode="Markdown"
+    )
+
+
+def _parse_duration_days(arg):
+    """Возвращает кол-во дней (int) или None если '∞'."""
+    if not arg: return None
+    if arg.lower() in ("inf", "infinity", "∞", "forever"): return None
+    try:
+        d = int(arg)
+        if d <= 0: return None
+        return d
+    except: return None
+
+
+@dp.message(Command("ban_withdraw"))
+async def cmd_ban_withdraw(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split(maxsplit=3)
+    if len(args) < 2:
+        return await message.answer("Формат: `/ban_withdraw <user_id|all> [days] [reason]`", parse_mode="Markdown")
+    target = args[1].lower()
+    days = _parse_duration_days(args[2]) if len(args) >= 3 else None
+    reason = args[3] if len(args) >= 4 else "Решение администрации"
+
+    if target == "all":
+        await set_setting("withdraw_disabled", True)
+        await message.answer("🚫 Вывод средств **заблокирован глобально** для всех", parse_mode="Markdown")
+        return
+
+    try:
+        uid = int(target)
+    except: return await message.answer("❌ user_id должен быть числом или `all`")
+
+    until = datetime.now() + timedelta(days=days) if days else None
+    async with db_pool.acquire() as conn:
+        await conn.execute("""
+            INSERT INTO user_restrictions (user_id, restriction, until, reason) VALUES ($1, 'withdraw', $2, $3)
+            ON CONFLICT (user_id, restriction) DO UPDATE SET until = EXCLUDED.until, reason = EXCLUDED.reason
+        """, uid, until, reason)
+    until_txt = f"до {until.strftime('%Y-%m-%d %H:%M')}" if until else "навсегда"
+    await message.answer(f"🚫 Вывод для `{uid}` заблокирован {until_txt}\nПричина: {reason}", parse_mode="Markdown")
+
+
+@dp.message(Command("unban_withdraw"))
+async def cmd_unban_withdraw(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split()
+    if len(args) < 2:
+        return await message.answer("Формат: `/unban_withdraw <user_id|all>`", parse_mode="Markdown")
+    target = args[1].lower()
+
+    if target == "all":
+        await set_setting("withdraw_disabled", False)
+        async with db_pool.acquire() as conn:
+            await conn.execute("DELETE FROM user_restrictions WHERE restriction = 'withdraw'")
+        await message.answer("✅ Глобальная блокировка вывода снята")
+        return
+
+    try:
+        uid = int(target)
+    except: return await message.answer("❌ user_id должен быть числом или `all`")
+
+    async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM user_restrictions WHERE user_id = $1 AND restriction = 'withdraw'", uid)
+    await message.answer(f"✅ Вывод для `{uid}` разблокирован", parse_mode="Markdown")
+
+
+@dp.message(Command("ban_game"))
+async def cmd_ban_game(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split(maxsplit=4)
+    if len(args) < 3:
+        return await message.answer("Формат: `/ban_game <game|all> <user_id|all> [days] [reason]`", parse_mode="Markdown")
+    game = args[1].lower()
+    target = args[2].lower()
+    days = _parse_duration_days(args[3]) if len(args) >= 4 else None
+    reason = args[4] if len(args) >= 5 else "Решение администрации"
+
+    if game != "all" and game not in GAMES_LIST:
+        return await message.answer(f"❌ Неизвестная игра. Доступные: {', '.join(GAMES_LIST)}")
+
+    if target == "all":
+        s = await get_settings()
+        g = dict(s.get("games_disabled", {}))
+        if game == "all":
+            for gg in GAMES_LIST: g[gg] = True
+        else:
+            g[game] = True
+        await set_setting("games_disabled", g)
+        await message.answer(f"🚫 Игры **{game if game != 'all' else 'все'}** заблокированы глобально", parse_mode="Markdown")
+        return
+
+    try:
+        uid = int(target)
+    except: return await message.answer("❌ user_id должен быть числом или `all`")
+
+    until = datetime.now() + timedelta(days=days) if days else None
+    restrictions_to_add = GAMES_LIST if game == "all" else [game]
+    async with db_pool.acquire() as conn:
+        for r in restrictions_to_add:
+            await conn.execute("""
+                INSERT INTO user_restrictions (user_id, restriction, until, reason) VALUES ($1, $2, $3, $4)
+                ON CONFLICT (user_id, restriction) DO UPDATE SET until = EXCLUDED.until, reason = EXCLUDED.reason
+            """, uid, r, until, reason)
+
+    until_txt = f"до {until.strftime('%Y-%m-%d %H:%M')}" if until else "навсегда"
+    await message.answer(f"🚫 Игра/игры `{game}` для `{uid}` заблокированы {until_txt}\nПричина: {reason}", parse_mode="Markdown")
+
+
+@dp.message(Command("unban_game"))
+async def cmd_unban_game(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split()
+    if len(args) < 3:
+        return await message.answer("Формат: `/unban_game <game|all> <user_id|all>`", parse_mode="Markdown")
+    game = args[1].lower()
+    target = args[2].lower()
+
+    if target == "all":
+        if game == "all":
+            await set_setting("games_disabled", {})
+        else:
+            s = await get_settings()
+            g = dict(s.get("games_disabled", {}))
+            g[game] = False
+            await set_setting("games_disabled", g)
+        await message.answer(f"✅ Глобальная блокировка игры `{game}` снята", parse_mode="Markdown")
+        return
+
+    try:
+        uid = int(target)
+    except: return await message.answer("❌ user_id должен быть числом или `all`")
+
+    async with db_pool.acquire() as conn:
+        if game == "all":
+            await conn.execute("DELETE FROM user_restrictions WHERE user_id = $1 AND restriction = ANY($2::text[])", uid, list(GAMES_LIST))
+        else:
+            await conn.execute("DELETE FROM user_restrictions WHERE user_id = $1 AND restriction = $2", uid, game)
+    await message.answer(f"✅ Игра `{game}` для `{uid}` разблокирована", parse_mode="Markdown")
+
+
+@dp.message(Command("ban_user"))
+async def cmd_ban_user(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split(maxsplit=3)
+    if len(args) < 2:
+        return await message.answer("Формат: `/ban_user <user_id> [days] [reason]`", parse_mode="Markdown")
+    try:
+        uid = int(args[1])
+    except: return await message.answer("❌ user_id должен быть числом")
+    days = _parse_duration_days(args[2]) if len(args) >= 3 else None
+    reason = args[3] if len(args) >= 4 else "Решение администрации"
+    until = datetime.now() + timedelta(days=days) if days else None
+
+    restrictions_to_add = list(GAMES_LIST) + ["withdraw"]
+    async with db_pool.acquire() as conn:
+        for r in restrictions_to_add:
+            await conn.execute("""
+                INSERT INTO user_restrictions (user_id, restriction, until, reason) VALUES ($1, $2, $3, $4)
+                ON CONFLICT (user_id, restriction) DO UPDATE SET until = EXCLUDED.until, reason = EXCLUDED.reason
+            """, uid, r, until, reason)
+
+    until_txt = f"до {until.strftime('%Y-%m-%d %H:%M')}" if until else "навсегда"
+    await message.answer(f"🚫 Пользователь `{uid}` заблокирован {until_txt}\nВывод + все игры\nПричина: {reason}", parse_mode="Markdown")
+
+
+@dp.message(Command("unban_user"))
+async def cmd_unban_user(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split()
+    if len(args) < 2:
+        return await message.answer("Формат: `/unban_user <user_id>`", parse_mode="Markdown")
+    try:
+        uid = int(args[1])
+    except: return await message.answer("❌ user_id должен быть числом")
+    async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM user_restrictions WHERE user_id = $1", uid)
+    await message.answer(f"✅ Пользователь `{uid}` разблокирован полностью", parse_mode="Markdown")
+
+
+@dp.message(Command("restrictions"))
+async def cmd_restrictions(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split()
+    if len(args) < 2:
+        return await message.answer("Формат: `/restrictions <user_id>`", parse_mode="Markdown")
+    try:
+        uid = int(args[1])
+    except: return await message.answer("❌ user_id должен быть числом")
+
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT restriction, until, reason FROM user_restrictions
+            WHERE user_id = $1 AND (until IS NULL OR until > NOW())
+            ORDER BY restriction
+        """, uid)
+
+    if not rows:
+        return await message.answer(f"✅ У `{uid}` нет активных ограничений", parse_mode="Markdown")
+
+    lines = [f"🚫 **Ограничения `{uid}`:**\n"]
+    for r in rows:
+        until = r['until']
+        until_txt = "навсегда" if not until else until.strftime('%Y-%m-%d %H:%M')
+        lines.append(f"• `{r['restriction']}` — {until_txt} — {r['reason'] or ''}")
+    await message.answer("\n".join(lines), parse_mode="Markdown")
+
+
+@dp.message(Command("maintenance"))
+async def cmd_maintenance(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split()
+    if len(args) < 2 or args[1].lower() not in ("on", "off"):
+        return await message.answer("Формат: `/maintenance on|off`", parse_mode="Markdown")
+    val = args[1].lower() == "on"
+    await set_setting("maintenance", val)
+    await message.answer(f"{'🔧 Сервер на техобслуживании (API закрыт)' if val else '✅ Техобслуживание выключено'}", parse_mode="Markdown")
+
+
+@dp.message(Command("settings"))
+async def cmd_settings(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    s = await get_settings()
+    lines = ["⚙️ **Текущие настройки:**\n"]
+    lines.append(f"maintenance: `{s.get('maintenance', False)}`")
+    lines.append(f"withdraw_disabled: `{s.get('withdraw_disabled', False)}`")
+    games = s.get("games_disabled", {})
+    if isinstance(games, dict):
+        active = [k for k, v in games.items() if v]
+        if active:
+            lines.append(f"games_disabled: `{', '.join(active)}`")
+        else:
+            lines.append("games_disabled: `—`")
+    await message.answer("\n".join(lines), parse_mode="Markdown")
+
+
+# ===== CALLBACKS =====
 @dp.callback_query(lambda c: c.data == "deposit_ton")
 async def process_payments(callback: types.CallbackQuery):
     await callback.message.answer("Пополнение: Web App → Профиль → Пополнить.")
@@ -2339,33 +3044,37 @@ async def process_withdrawal_admin(callback: types.CallbackQuery):
     if callback.from_user.id != ADMIN_TELEGRAM_ID: return await callback.answer("Нет прав", show_alert=True)
     action, wd_id = callback.data.split("_")[1], int(callback.data.split("_")[2])
     async with db_pool.acquire() as conn:
-        row = await conn.fetchrow("SELECT user_id, amount, wallet, status FROM withdrawals WHERE id = $1", wd_id)
-        if not row or row['status'] != 'pending': return await callback.answer("Заявка уже обработана!", show_alert=True)
-        user_id, amount, wallet = row['user_id'], row['amount'], row['wallet']
-        if action == "approve":
-            await conn.execute("UPDATE withdrawals SET status = 'completed' WHERE id = $1", wd_id)
-            try:
-                await bot.send_message(
-                    user_id,
-                    f"✅ Ваша заявка на вывод **{amount} GRAM** в обработке.\n"
-                    f"Обработка занимает до недели.\n"
-                    f"В случае вопросов пишите в поддержку @Gl_moderator",
-                    parse_mode="Markdown"
-                )
-            except: pass
-            await callback.message.edit_text(f"{callback.message.text}\n\n**СТАТУС:** ✅ ПРИНЯТА")
-        elif action == "reject":
-            await conn.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = $1", wd_id)
-            await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", amount, user_id)
-            try:
-                await bot.send_message(
-                    user_id,
-                    f"❌ Ваша заявка на вывод **{amount} GRAM** отклонена.\n"
-                    f"Средства возвращены на баланс.",
-                    parse_mode="Markdown"
-                )
-            except: pass
-            await callback.message.edit_text(f"{callback.message.text}\n\n**СТАТУС:** ❌ ОТКЛОНЕНА")
+        async with conn.transaction():
+            row = await conn.fetchrow("SELECT user_id, amount, wallet, status FROM withdrawals WHERE id = $1 FOR UPDATE", wd_id)
+            if not row or row['status'] != 'pending': return await callback.answer("Заявка уже обработана!", show_alert=True)
+            user_id, amount, wallet = row['user_id'], row['amount'], row['wallet']
+            if action == "approve":
+                await conn.execute("UPDATE withdrawals SET status = 'completed' WHERE id = $1", wd_id)
+            elif action == "reject":
+                await conn.execute("UPDATE withdrawals SET status = 'rejected' WHERE id = $1", wd_id)
+                await conn.execute("UPDATE users SET balance = balance + $1 WHERE user_id = $2", amount, user_id)
+
+    if action == "approve":
+        try:
+            await bot.send_message(
+                user_id,
+                f"✅ Ваша заявка на вывод **{amount} GRAM** в обработке.\n"
+                f"Обработка занимает до недели.\n"
+                f"В случае вопросов пишите в поддержку @Gl_moderator",
+                parse_mode="Markdown"
+            )
+        except: pass
+        await callback.message.edit_text(f"{callback.message.text}\n\n**СТАТУС:** ✅ ПРИНЯТА")
+    elif action == "reject":
+        try:
+            await bot.send_message(
+                user_id,
+                f"❌ Ваша заявка на вывод **{amount} GRAM** отклонена.\n"
+                f"Средства возвращены на баланс.",
+                parse_mode="Markdown"
+            )
+        except: pass
+        await callback.message.edit_text(f"{callback.message.text}\n\n**СТАТУС:** ❌ ОТКЛОНЕНА")
     await callback.answer()
 
 
@@ -2374,7 +3083,7 @@ async def main():
     try:
         await init_db()
 
-        app = web.Application()
+        app = web.Application(middlewares=[db_middleware])
         app.router.add_get('/api/health', api_health)
         app.router.add_get('/api/balance', api_get_balance)
         app.router.add_post('/api/deposit', api_deposit)
@@ -2407,6 +3116,10 @@ async def main():
         app.router.add_post('/api/reis/play', api_reis_play)
         app.router.add_post('/api/crash/start', api_crash_start)
         app.router.add_post('/api/crash/cashout', api_crash_cashout)
+        app.router.add_post('/api/dice/play', api_dice_play)
+        app.router.add_post('/api/dice/ladder/start', api_dice_ladder_start)
+        app.router.add_post('/api/dice/ladder/step', api_dice_ladder_step)
+        app.router.add_post('/api/dice/ladder/cashout', api_dice_ladder_cashout)
         app.router.add_post('/api/plinko/play', api_plinko_play)
         app.router.add_post('/api/cow/start', api_cow_start)
         app.router.add_post('/api/cow/step', api_cow_step)
