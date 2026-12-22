@@ -25,6 +25,7 @@ from aiogram.types import (
     InlineQueryResultArticle, InputTextMessageContent,
     InlineKeyboardMarkup, InlineKeyboardButton
 )
+from aiogram.exceptions import TelegramForbiddenError, TelegramRetryAfter, TelegramBadRequest
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s | %(levelname)s | %(message)s", stream=sys.stdout)
 logging.info("=" * 60)
@@ -93,7 +94,7 @@ DICE_SAFE_CHANCE = 0.01
 DICE_EXACT_MULT = 5.60
 
 # ===== RATE LIMIT =====
-RATE_LIMITS = {}  # (user_id, endpoint) -> [timestamps]
+RATE_LIMITS = {}
 
 def check_rate_limit(user_id, endpoint, max_calls=30, window=60):
     key = (int(user_id), endpoint)
@@ -110,7 +111,6 @@ def check_rate_limit(user_id, endpoint, max_calls=30, window=60):
 _settings_cache = {"ts": 0, "data": {}}
 
 async def get_settings():
-    """Возвращает dict настроек из БД (кэш 10 сек)."""
     global _settings_cache
     if time.time() - _settings_cache["ts"] < 10:
         return _settings_cache["data"]
@@ -153,7 +153,6 @@ async def is_game_disabled(game_name):
     return False
 
 async def get_user_restrictions(user_id):
-    """Возвращает set активных ограничений (без истёкших)."""
     try:
         async with db_pool.acquire() as conn:
             rows = await conn.fetch("""
@@ -174,7 +173,6 @@ async def has_restriction(user_id, restriction):
             for g in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow"):
                 if await is_game_disabled(g):
                     return True
-            # если есть персональный запрет на "games"
             restr = await get_user_restrictions(user_id)
             return "games" in restr
         if await is_game_disabled(restriction):
@@ -218,11 +216,14 @@ async def init_db():
             ("ALTER TABLE users ADD COLUMN IF NOT EXISTS wager_needed DOUBLE PRECISION DEFAULT 0", "ADD users.wager_needed"),
             ("ALTER TABLE users ADD COLUMN IF NOT EXISTS first_name TEXT", "ADD users.first_name"),
             ("ALTER TABLE users ADD COLUMN IF NOT EXISTS photo_url TEXT", "ADD users.photo_url"),
+            ("ALTER TABLE users ADD COLUMN IF NOT EXISTS username TEXT", "ADD users.username"),
             ("ALTER TABLE users ADD COLUMN IF NOT EXISTS level INT DEFAULT 1", "ADD users.level"),
             ("ALTER TABLE users ADD COLUMN IF NOT EXISTS total_wagered DOUBLE PRECISION DEFAULT 0", "ADD users.total_wagered"),
             ("ALTER TABLE users ADD COLUMN IF NOT EXISTS total_deposited DOUBLE PRECISION DEFAULT 0", "ADD users.total_deposited"),
         ]:
             await _safe_migrate(conn, sql, name)
+
+        await _safe_migrate(conn, "CREATE INDEX IF NOT EXISTS users_username_idx ON users(LOWER(username))", "INDEX users.username")
 
         await _safe_migrate(conn, """
             CREATE TABLE IF NOT EXISTS withdrawals (
@@ -388,7 +389,6 @@ async def init_db():
             )
         """, "CREATE check_activations")
 
-        # ===== DICE LADDERS =====
         await _safe_migrate(conn, """
             CREATE TABLE IF NOT EXISTS dice_ladders (
                 user_id BIGINT PRIMARY KEY,
@@ -402,7 +402,6 @@ async def init_db():
             )
         """, "CREATE dice_ladders")
 
-        # ===== SETTINGS =====
         await _safe_migrate(conn, """
             CREATE TABLE IF NOT EXISTS settings (
                 key TEXT PRIMARY KEY,
@@ -411,7 +410,6 @@ async def init_db():
             )
         """, "CREATE settings")
 
-        # ===== USER RESTRICTIONS =====
         await _safe_migrate(conn, """
             CREATE TABLE IF NOT EXISTS user_restrictions (
                 user_id BIGINT NOT NULL,
@@ -470,12 +468,15 @@ async def deduct_bet(user_id, bet, is_demo=False):
 async def save_user_profile(user_id, user_data):
     first_name = user_data.get("first_name")
     photo_url = user_data.get("photo_url")
-    if first_name or photo_url:
+    username = user_data.get("username")
+    if username:
+        username = username.lower()
+    if first_name or photo_url or username:
         try:
             async with db_pool.acquire() as conn:
                 await conn.execute(
-                    "UPDATE users SET first_name = COALESCE($1, first_name), photo_url = COALESCE($2, photo_url) WHERE user_id = $3",
-                    first_name, photo_url, user_id
+                    "UPDATE users SET first_name = COALESCE($1, first_name), photo_url = COALESCE($2, photo_url), username = COALESCE($3, username) WHERE user_id = $4",
+                    first_name, photo_url, username, user_id
                 )
         except Exception as e:
             logging.error(f"[save_user_profile] failed: {e}")
@@ -627,7 +628,6 @@ async def db_middleware(request, handler):
     if db_pool is None and request.path != "/api/health":
         return web.json_response({"error": "DB not ready"}, status=503)
     if request.path != "/api/health" and await is_maintenance():
-        # Админские /api не блокируем, если когда-то появятся — сейчас просто всё
         return web.json_response({"error": "Сервер на техобслуживании"}, status=503)
     return await handler(request)
 
@@ -650,7 +650,6 @@ async def api_get_balance(request):
         logging.error(f"[api_get_balance] bonus fetch failed: {e}")
         result["deposit_bonus_pct"] = 0
     result["withdrawable"] = max(0.0, float(result["balance"]) - float(result["wager_needed"]))
-    # Статусы блокировок для UI
     result["restrictions"] = {
         "withdraw_blocked": await has_restriction(user_id, "withdraw"),
         "games_blocked": await has_restriction(user_id, "games"),
@@ -701,7 +700,6 @@ def extract_boc_hash(boc_b64: str):
 
 
 async def find_deposit_in_tonapi(amount_ton: float, user_id: int):
-    """Ищет свежую транзакцию на merchant с суммой ≈ amount_ton."""
     url = f"{TONAPI_BASE}/blockchain/accounts/{MERCHANT_WALLET_RAW}/transactions?limit=100"
     headers = {"Authorization": f"Bearer {TONAPI_KEY}"}
     try:
@@ -1773,7 +1771,7 @@ async def api_reis_play(request):
     })
 
 
-# ===== CRASH (V.ESCAPE) — с фиксами безопасности =====
+# ===== CRASH (V.ESCAPE) =====
 def generate_crash_point():
     S1 = 0.96
     P2 = 0.33
@@ -1798,7 +1796,6 @@ async def api_crash_start(request):
 
     now = time.time()
 
-    # ✅ Возврат старой ставки, если игра перезаписывается
     if user_id in active_crash_games:
         old = active_crash_games.pop(user_id)
         try:
@@ -1806,7 +1803,6 @@ async def api_crash_start(request):
         except Exception as e:
             logging.error(f"[CRASH] refund failed: {e}")
 
-    # Очистка старых
     for uid in list(active_crash_games.keys()):
         if now - active_crash_games[uid].get("ts", 0) > STALE_SECONDS:
             del active_crash_games[uid]
@@ -1857,11 +1853,9 @@ async def api_crash_cashout(request):
     bet = game["bet"]
     is_demo = game["is_demo"]
 
-    # ✅ Считаем multiplier ТОЛЬКО на сервере
     actual_x = math.exp(0.11 * elapsed)
 
     if actual_x >= crash:
-        # игра уже завершилась — клиент не успел забрать
         del active_crash_games[user_id]
         db_user = await get_user(user_id)
         return web.json_response({
@@ -1910,7 +1904,6 @@ def dice_check(n, choice, bet_type):
 
 
 async def api_dice_play(request):
-    """V.1 (threshold) и V.2 (evenodd / half / exact)."""
     user_data = validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data: return web.json_response({"error": "Unauthorized"}, status=401)
     user_id = user_data.get("id")
@@ -1922,7 +1915,7 @@ async def api_dice_play(request):
         return web.json_response({"error": "Слишком много запросов"}, status=429)
 
     data = await request.json()
-    mode = str(data.get("mode", "v1"))  # v1 | v2
+    mode = str(data.get("mode", "v1"))
     bet = float(data.get("bet", 0))
     is_demo = bool(data.get("is_demo", False))
 
@@ -2012,7 +2005,6 @@ async def api_dice_ladder_start(request):
     async with db_pool.acquire() as conn:
         existing = await conn.fetchrow("SELECT * FROM dice_ladders WHERE user_id = $1 FOR UPDATE", user_id)
         if existing:
-            # возврат старой ставки
             await conn.execute("DELETE FROM dice_ladders WHERE user_id = $1", user_id)
             try:
                 await update_balance(user_id, float(existing['bet']), bool(existing['is_demo']))
@@ -2073,7 +2065,6 @@ async def api_dice_ladder_step(request):
                     "round": round_num + 1,
                 })
             else:
-                # Проигрыш — проверяем сейф
                 safe_triggered = False
                 if not safe_used:
                     safe_triggered = random.random() < DICE_SAFE_CHANCE
@@ -2088,7 +2079,6 @@ async def api_dice_ladder_step(request):
                         "mult": new_mult, "round": round_num + 1,
                     })
                 else:
-                    # сгорела
                     await conn.execute("DELETE FROM dice_ladders WHERE user_id = $1", user_id)
                     db_user = await get_user(user_id)
                     return web.json_response({
@@ -2565,11 +2555,50 @@ async def chosen_inline_handler(chosen: types.ChosenInlineResult):
         logging.error(f"[CHOSEN_INLINE] notify failed: {e}")
 
 
+# ===== USER RESOLVER (ID или @username) =====
+async def resolve_user(target: str):
+    """
+    Возвращает user_id (int) по строке:
+    - число → int
+    - @username → поиск в users по LOWER(username)
+    - username без @ → то же самое
+    - если не нашли в БД — пробуем bot.get_chat()
+    None — если не удалось.
+    """
+    if target is None:
+        return None
+    t = str(target).strip()
+    if not t:
+        return None
+    if t.isdigit():
+        return int(t)
+    uname = t[1:] if t.startswith("@") else t
+    uname = uname.lower()
+    if not uname:
+        return None
+    try:
+        async with db_pool.acquire() as conn:
+            uid = await conn.fetchval(
+                "SELECT user_id FROM users WHERE LOWER(username) = $1 LIMIT 1", uname
+            )
+        if uid:
+            return int(uid)
+    except Exception as e:
+        logging.error(f"[resolve_user] DB error: {e}")
+    # fallback — через Telegram (для публичных юзернеймов)
+    try:
+        chat = await bot.get_chat("@" + uname)
+        return int(chat.id)
+    except Exception:
+        return None
+
+
 # ===== BOT COMMANDS =====
 @dp.message(Command("start"))
 async def cmd_start(message: types.Message):
     user_id = message.from_user.id
     first_name = message.from_user.first_name
+    username = message.from_user.username
     await get_user(user_id)
 
     parts = (message.text or "").split()
@@ -2596,14 +2625,13 @@ async def cmd_start(message: types.Message):
         except Exception as e:
             logging.warning(f"[REF] parse error: {e}")
 
-    if first_name:
-        try:
-            async with db_pool.acquire() as conn:
-                await conn.execute(
-                    "UPDATE users SET first_name = COALESCE($1, first_name) WHERE user_id = $2",
-                    first_name, user_id
-                )
-        except: pass
+    try:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE users SET first_name = COALESCE($1, first_name), username = COALESCE($2, username) WHERE user_id = $3",
+                first_name, (username.lower() if username else None), user_id
+            )
+    except: pass
 
     builder = InlineKeyboardBuilder()
     builder.button(text="Играть в Arcade Hub", web_app=WebAppInfo(url=GAME_URL))
@@ -2615,15 +2643,257 @@ async def cmd_start(message: types.Message):
 @dp.message(Command("addbalance"))
 async def cmd_addbalance(message: types.Message):
     if message.from_user.id != ADMIN_TELEGRAM_ID: return
-    args = message.text.split()
-    if len(args) < 2: return await message.answer("🛠 Использование: `/addbalance 500`", parse_mode="Markdown")
+    args = message.text.split(maxsplit=2)
+    if len(args) < 3:
+        return await message.answer("🛠 Использование: `/addbalance <@username|id> <amount>`", parse_mode="Markdown")
+    target = args[1]
     try:
-        amount = float(args[1])
-        await get_user(message.from_user.id)
-        new_bal = await update_balance(message.from_user.id, amount, is_demo=False)
-        await message.answer(f"✅ Зачислено: `{amount}`\nНовый баланс: `{new_bal}`", parse_mode="Markdown")
-    except Exception as e:
-        await message.answer(f"❌ Ошибка: {e}")
+        amount = float(args[2].replace(",", "."))
+    except Exception:
+        return await message.answer("❌ Сумма должна быть числом")
+    uid = await resolve_user(target)
+    if not uid:
+        return await message.answer(f"❌ Не нашёл пользователя `{target}`", parse_mode="Markdown")
+    await get_user(uid)
+    new_bal = await update_balance(uid, amount, is_demo=False)
+    await message.answer(f"✅ Зачислено `{amount}` пользователю `{target}` (id `{uid}`)\nНовый баланс: `{new_bal}`", parse_mode="Markdown")
+
+
+@dp.message(Command("setbalance"))
+async def cmd_setbalance(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split(maxsplit=2)
+    if len(args) < 3:
+        return await message.answer("🛠 Использование: `/setbalance <@username|id> <amount>`", parse_mode="Markdown")
+    target = args[1]
+    try:
+        amount = float(args[2].replace(",", "."))
+    except Exception:
+        return await message.answer("❌ Сумма должна быть числом")
+    uid = await resolve_user(target)
+    if not uid:
+        return await message.answer(f"❌ Не нашёл пользователя `{target}`", parse_mode="Markdown")
+    await get_user(uid)
+    async with db_pool.acquire() as conn:
+        await conn.execute("UPDATE users SET balance = $1 WHERE user_id = $2", amount, uid)
+    await message.answer(f"✅ Баланс пользователя `{target}` (id `{uid}`) установлен на `{amount}` GRAM", parse_mode="Markdown")
+
+
+@dp.message(Command("users"))
+async def cmd_users(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split()
+    page = 1
+    if len(args) >= 2 and args[1].isdigit():
+        page = max(1, int(args[1]))
+    per_page = 20
+    offset = (page - 1) * per_page
+    async with db_pool.acquire() as conn:
+        total = await conn.fetchval("SELECT COUNT(*) FROM users")
+        rows = await conn.fetch("""
+            SELECT user_id, username, first_name, balance, level, total_deposited, total_wagered
+            FROM users
+            ORDER BY user_id DESC
+            LIMIT $1 OFFSET $2
+        """, per_page, offset)
+    if total == 0:
+        return await message.answer("👥 Пользователей пока нет.")
+    total_pages = max(1, (total + per_page - 1) // per_page)
+    lines = [f"👥 **Игроки** (стр. {page}/{total_pages}, всего {total}):\n"]
+    for r in rows:
+        uname = f"@{r['username']}" if r['username'] else "—"
+        fname = r['first_name'] or "—"
+        lines.append(
+            f"`{r['user_id']}` · {uname} · {fname} · 💰 {float(r['balance'] or 0):.2f} · L{r['level'] or 1} · 📥 {float(r['total_deposited'] or 0):.2f} · 🎲 {float(r['total_wagered'] or 0):.2f}"
+        )
+    lines.append(f"\nСтр.: `/users {page+1}`" if page < total_pages else "\nЭто последняя страница.")
+    await message.answer("\n".join(lines), parse_mode="Markdown")
+
+
+@dp.message(Command("userinfo", "find"))
+async def cmd_userinfo(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split(maxsplit=1)
+    if len(args) < 2:
+        return await message.answer("🛠 Использование: `/userinfo <@username|id>`", parse_mode="Markdown")
+    target = args[1].strip()
+    uid = await resolve_user(target)
+    if not uid:
+        return await message.answer(f"❌ Не нашёл пользователя `{target}`", parse_mode="Markdown")
+    async with db_pool.acquire() as conn:
+        row = await conn.fetchrow("""
+            SELECT user_id, username, first_name, balance, demo_balance, wager_needed, ref_balance,
+                   level, total_deposited, total_wagered, deposit_bonus_pct, referrer_id
+            FROM users WHERE user_id = $1
+        """, uid)
+        refs = await conn.fetchval("SELECT COUNT(*) FROM users WHERE referrer_id = $1", uid)
+        restr = await conn.fetch("""
+            SELECT restriction, until, reason FROM user_restrictions
+            WHERE user_id = $1 AND (until IS NULL OR until > NOW())
+            ORDER BY restriction
+        """, uid)
+    if not row:
+        return await message.answer(f"❌ Пользователь `{uid}` не найден в БД", parse_mode="Markdown")
+    uname = f"@{row['username']}" if row['username'] else "—"
+    lines = [
+        f"👤 **Карточка игрока**",
+        f"ID: `{row['user_id']}`",
+        f"Юзернейм: {uname}",
+        f"Имя: {row['first_name'] or '—'}",
+        f"Баланс: `{float(row['balance'] or 0):.2f}` GRAM",
+        f"Демо: `{float(row['demo_balance'] or 0):.2f}`",
+        f"Отыграть: `{float(row['wager_needed'] or 0):.2f}`",
+        f"Реф. баланс: `{float(row['ref_balance'] or 0):.2f}`",
+        f"Уровень: `{row['level'] or 1}`",
+        f"Депозит всего: `{float(row['total_deposited'] or 0):.2f}`",
+        f"Оборот: `{float(row['total_wagered'] or 0):.2f}`",
+        f"Бонус к депозиту: `{float(row['deposit_bonus_pct'] or 0):.0f}%`",
+        f"Реферер: `{row['referrer_id'] or '—'}`",
+        f"Рефералов: `{refs}`",
+    ]
+    if restr:
+        lines.append("\n🚫 **Активные ограничения:**")
+        for r in restr:
+            until = r['until']
+            until_txt = "навсегда" if not until else until.strftime('%Y-%m-%d %H:%M')
+            lines.append(f"• `{r['restriction']}` — {until_txt} — {r['reason'] or ''}")
+    await message.answer("\n".join(lines), parse_mode="Markdown")
+
+
+@dp.message(Command("resetuser"))
+async def cmd_resetuser(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    args = message.text.split(maxsplit=1)
+    if len(args) < 2:
+        return await message.answer("🛠 Использование: `/resetuser <@username|id>`\nСбросит wager_needed, ref_balance, deposit_bonus_pct", parse_mode="Markdown")
+    target = args[1].strip()
+    uid = await resolve_user(target)
+    if not uid:
+        return await message.answer(f"❌ Не нашёл пользователя `{target}`", parse_mode="Markdown")
+    async with db_pool.acquire() as conn:
+        res = await conn.execute(
+            "UPDATE users SET wager_needed = 0, ref_balance = 0, deposit_bonus_pct = 0 WHERE user_id = $1", uid
+        )
+    await message.answer(f"✅ Сброшено для `{target}` (id `{uid}`): {res}", parse_mode="Markdown")
+
+
+@dp.message(Command("pending_withdraws"))
+async def cmd_pending_withdraws(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT w.id, w.user_id, w.amount, w.wallet, w.created_at, u.username, u.first_name
+            FROM withdrawals w LEFT JOIN users u ON u.user_id = w.user_id
+            WHERE w.status = 'pending'
+            ORDER BY w.id ASC LIMIT 50
+        """)
+    if not rows:
+        return await message.answer("📭 Нет pending-заявок на вывод.")
+    lines = [f"📤 **Pending-выводы ({len(rows)}):**\n"]
+    for r in rows:
+        uname = f"@{r['username']}" if r['username'] else (r['first_name'] or "—")
+        lines.append(f"#{r['id']} · {uname} (`{r['user_id']}`) · **{float(r['amount']):.2f} GRAM** · `{r['wallet']}`")
+    await message.answer("\n".join(lines), parse_mode="Markdown")
+
+
+@dp.message(Command("active_games"))
+async def cmd_active_games(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    try:
+        async with db_pool.acquire() as conn:
+            dl = await conn.fetchval("SELECT COUNT(*) FROM dice_ladders")
+            cow = await conn.fetchval("SELECT COUNT(*) FROM cow_games")
+    except Exception:
+        dl, cow = 0, 0
+    lines = [
+        "🎮 **Активные игры в памяти:**",
+        f"• Mines: `{len(active_mines_games)}`",
+        f"• Reis: `{len(active_reis)}`",
+        f"• Crash: `{len(active_crash_games)}`",
+        f"• Dice Ladder (БД): `{dl}`",
+        f"• Cow (БД): `{cow}`",
+    ]
+    await message.answer("\n".join(lines), parse_mode="Markdown")
+
+
+@dp.message(Command("stats"))
+async def cmd_stats(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    async with db_pool.acquire() as conn:
+        users_total = await conn.fetchval("SELECT COUNT(*) FROM users")
+        users_today = await conn.fetchval("SELECT COUNT(*) FROM users WHERE user_id IS NOT NULL")
+        dep_sum = await conn.fetchval("SELECT COALESCE(SUM(amount), 0) FROM deposits")
+        dep_cnt = await conn.fetchval("SELECT COUNT(*) FROM deposits")
+        wd_pending = await conn.fetchval("SELECT COUNT(*) FROM withdrawals WHERE status = 'pending'")
+        wd_done = await conn.fetchval("SELECT COUNT(*) FROM withdrawals WHERE status = 'completed'")
+        wd_sum = await conn.fetchval("SELECT COALESCE(SUM(amount), 0) FROM withdrawals WHERE status = 'completed'")
+        games_bal = await conn.fetchval("SELECT COALESCE(SUM(balance), 0) FROM users")
+        promo_cnt = await conn.fetchval("SELECT COUNT(*) FROM promo_codes")
+        task_cnt = await conn.fetchval("SELECT COUNT(*) FROM tasks")
+        checks_active = await conn.fetchval("SELECT COUNT(*) FROM checks WHERE status = 'active'")
+    lines = [
+        "📊 **Статистика**",
+        f"👥 Пользователей: `{users_total}`",
+        f"💰 Суммарный баланс: `{float(games_bal or 0):.2f}` GRAM",
+        f"📥 Депозитов: `{dep_cnt}` на `{float(dep_sum or 0):.2f}` GRAM",
+        f"📤 Выводов: pending `{wd_pending}`, completed `{wd_done}` на `{float(wd_sum or 0):.2f}` GRAM",
+        f"🎟 Активных чеков: `{checks_active}`",
+        f"🎁 Промокодов: `{promo_cnt}`",
+        f"📋 Заданий: `{task_cnt}`",
+    ]
+    await message.answer("\n".join(lines), parse_mode="Markdown")
+
+
+@dp.message(Command("broadcast"))
+async def cmd_broadcast(message: types.Message):
+    if message.from_user.id != ADMIN_TELEGRAM_ID: return
+    text = None
+    if message.reply_to_message:
+        text = message.reply_to_message.text or message.reply_to_message.caption or ""
+    else:
+        parts = message.text.split(maxsplit=1)
+        if len(parts) >= 2:
+            text = parts[1]
+    if not text:
+        return await message.answer(
+            "🛠 Использование: `/broadcast <текст>` или реплаем на сообщение с текстом.",
+            parse_mode="Markdown"
+        )
+    async with db_pool.acquire() as conn:
+        rows = await conn.fetch("SELECT user_id FROM users")
+    total = len(rows)
+    if total == 0:
+        return await message.answer("👥 Нет пользователей для рассылки.")
+    await message.answer(f"📣 Начинаю рассылку на `{total}` пользователей...", parse_mode="Markdown")
+    sent = 0
+    failed = 0
+    blocked = 0
+    for i, r in enumerate(rows, 1):
+        uid = int(r['user_id'])
+        try:
+            await bot.send_message(uid, text)
+            sent += 1
+        except TelegramForbiddenError:
+            blocked += 1
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(int(e.retry_after) + 1)
+            try:
+                await bot.send_message(uid, text)
+                sent += 1
+            except Exception:
+                failed += 1
+        except Exception as e:
+            failed += 1
+            logging.warning(f"[BROADCAST] {uid}: {e}")
+        if i % 25 == 0:
+            try:
+                await message.answer(f"⏳ Прогресс: {i}/{total} (отправлено {sent}, ошибок {failed}, заблокировали {blocked})")
+            except: pass
+            await asyncio.sleep(1.0)
+    await message.answer(
+        f"✅ Рассылка завершена.\nОтправлено: `{sent}`\nОшибок: `{failed}`\nЗаблокировали бота: `{blocked}`",
+        parse_mode="Markdown"
+    )
 
 
 @dp.message(Command("promo"))
@@ -2773,19 +3043,30 @@ async def cmd_task_delete(message: types.Message):
 # ===== ADMIN RESTRICTIONS =====
 GAMES_LIST = ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow")
 
-@dp.message(Command("admin"))
+@dp.message(Command("admin", "help_admin"))
 async def cmd_admin_help(message: types.Message):
     if message.from_user.id != ADMIN_TELEGRAM_ID: return
     await message.answer(
         "🛠 **Админ-команды**\n\n"
-        "**Блокировки игроков:**\n"
-        "`/ban_withdraw <user_id|all> [days] [reason]`\n"
-        "`/unban_withdraw <user_id|all>`\n"
-        "`/ban_game <game|all> <user_id|all> [days] [reason]`\n"
-        "`/unban_game <game|all> <user_id|all>`\n"
-        "`/ban_user <user_id> [days] [reason]` — всё сразу\n"
-        "`/unban_user <user_id>`\n"
-        "`/restrictions <user_id>` — показать ограничения\n\n"
+        "**Блокировки игроков** (можно указывать `@username` или числовой id):\n"
+        "`/ban_withdraw <@username|id|all> [days] [reason]`\n"
+        "`/unban_withdraw <@username|id|all>`\n"
+        "`/ban_game <game|all> <@username|id|all> [days] [reason]`\n"
+        "`/unban_game <game|all> <@username|id|all>`\n"
+        "`/ban_user <@username|id> [days] [reason]` — всё сразу\n"
+        "`/unban_user <@username|id>`\n"
+        "`/restrictions <@username|id>` — показать ограничения\n\n"
+        "**Игроки:**\n"
+        "`/users [page]` — список игроков\n"
+        "`/userinfo <@username|id>` — карточка игрока\n"
+        "`/addbalance <@username|id> <amount>` — прибавить баланс\n"
+        "`/setbalance <@username|id> <amount>` — установить баланс\n"
+        "`/resetuser <@username|id>` — сбросить wager/ref/bonus\n"
+        "`/pending_withdraws` — pending-заявки на вывод\n"
+        "`/active_games` — активные игры\n\n"
+        "**Рассылка / статистика:**\n"
+        "`/broadcast <текст>` или реплаем — рассылка всем\n"
+        "`/stats` — общая статистика\n\n"
         "**Глобально:**\n"
         "`/maintenance on|off`\n"
         "`/settings` — показать настройки\n\n"
@@ -2795,7 +3076,6 @@ async def cmd_admin_help(message: types.Message):
 
 
 def _parse_duration_days(arg):
-    """Возвращает кол-во дней (int) или None если '∞'."""
     if not arg: return None
     if arg.lower() in ("inf", "infinity", "∞", "forever"): return None
     try:
@@ -2810,19 +3090,19 @@ async def cmd_ban_withdraw(message: types.Message):
     if message.from_user.id != ADMIN_TELEGRAM_ID: return
     args = message.text.split(maxsplit=3)
     if len(args) < 2:
-        return await message.answer("Формат: `/ban_withdraw <user_id|all> [days] [reason]`", parse_mode="Markdown")
-    target = args[1].lower()
+        return await message.answer("Формат: `/ban_withdraw <@username|id|all> [days] [reason]`", parse_mode="Markdown")
+    target = args[1]
     days = _parse_duration_days(args[2]) if len(args) >= 3 else None
     reason = args[3] if len(args) >= 4 else "Решение администрации"
 
-    if target == "all":
+    if target.lower() == "all":
         await set_setting("withdraw_disabled", True)
         await message.answer("🚫 Вывод средств **заблокирован глобально** для всех", parse_mode="Markdown")
         return
 
-    try:
-        uid = int(target)
-    except: return await message.answer("❌ user_id должен быть числом или `all`")
+    uid = await resolve_user(target)
+    if not uid:
+        return await message.answer(f"❌ Не нашёл пользователя `{target}`", parse_mode="Markdown")
 
     until = datetime.now() + timedelta(days=days) if days else None
     async with db_pool.acquire() as conn:
@@ -2831,7 +3111,7 @@ async def cmd_ban_withdraw(message: types.Message):
             ON CONFLICT (user_id, restriction) DO UPDATE SET until = EXCLUDED.until, reason = EXCLUDED.reason
         """, uid, until, reason)
     until_txt = f"до {until.strftime('%Y-%m-%d %H:%M')}" if until else "навсегда"
-    await message.answer(f"🚫 Вывод для `{uid}` заблокирован {until_txt}\nПричина: {reason}", parse_mode="Markdown")
+    await message.answer(f"🚫 Вывод для `{target}` (id `{uid}`) заблокирован {until_txt}\nПричина: {reason}", parse_mode="Markdown")
 
 
 @dp.message(Command("unban_withdraw"))
@@ -2839,23 +3119,23 @@ async def cmd_unban_withdraw(message: types.Message):
     if message.from_user.id != ADMIN_TELEGRAM_ID: return
     args = message.text.split()
     if len(args) < 2:
-        return await message.answer("Формат: `/unban_withdraw <user_id|all>`", parse_mode="Markdown")
-    target = args[1].lower()
+        return await message.answer("Формат: `/unban_withdraw <@username|id|all>`", parse_mode="Markdown")
+    target = args[1]
 
-    if target == "all":
+    if target.lower() == "all":
         await set_setting("withdraw_disabled", False)
         async with db_pool.acquire() as conn:
             await conn.execute("DELETE FROM user_restrictions WHERE restriction = 'withdraw'")
         await message.answer("✅ Глобальная блокировка вывода снята")
         return
 
-    try:
-        uid = int(target)
-    except: return await message.answer("❌ user_id должен быть числом или `all`")
+    uid = await resolve_user(target)
+    if not uid:
+        return await message.answer(f"❌ Не нашёл пользователя `{target}`", parse_mode="Markdown")
 
     async with db_pool.acquire() as conn:
         await conn.execute("DELETE FROM user_restrictions WHERE user_id = $1 AND restriction = 'withdraw'", uid)
-    await message.answer(f"✅ Вывод для `{uid}` разблокирован", parse_mode="Markdown")
+    await message.answer(f"✅ Вывод для `{target}` (id `{uid}`) разблокирован", parse_mode="Markdown")
 
 
 @dp.message(Command("ban_game"))
@@ -2863,16 +3143,16 @@ async def cmd_ban_game(message: types.Message):
     if message.from_user.id != ADMIN_TELEGRAM_ID: return
     args = message.text.split(maxsplit=4)
     if len(args) < 3:
-        return await message.answer("Формат: `/ban_game <game|all> <user_id|all> [days] [reason]`", parse_mode="Markdown")
+        return await message.answer("Формат: `/ban_game <game|all> <@username|id|all> [days] [reason]`", parse_mode="Markdown")
     game = args[1].lower()
-    target = args[2].lower()
+    target = args[2]
     days = _parse_duration_days(args[3]) if len(args) >= 4 else None
     reason = args[4] if len(args) >= 5 else "Решение администрации"
 
     if game != "all" and game not in GAMES_LIST:
         return await message.answer(f"❌ Неизвестная игра. Доступные: {', '.join(GAMES_LIST)}")
 
-    if target == "all":
+    if target.lower() == "all":
         s = await get_settings()
         g = dict(s.get("games_disabled", {}))
         if game == "all":
@@ -2883,9 +3163,9 @@ async def cmd_ban_game(message: types.Message):
         await message.answer(f"🚫 Игры **{game if game != 'all' else 'все'}** заблокированы глобально", parse_mode="Markdown")
         return
 
-    try:
-        uid = int(target)
-    except: return await message.answer("❌ user_id должен быть числом или `all`")
+    uid = await resolve_user(target)
+    if not uid:
+        return await message.answer(f"❌ Не нашёл пользователя `{target}`", parse_mode="Markdown")
 
     until = datetime.now() + timedelta(days=days) if days else None
     restrictions_to_add = GAMES_LIST if game == "all" else [game]
@@ -2897,7 +3177,7 @@ async def cmd_ban_game(message: types.Message):
             """, uid, r, until, reason)
 
     until_txt = f"до {until.strftime('%Y-%m-%d %H:%M')}" if until else "навсегда"
-    await message.answer(f"🚫 Игра/игры `{game}` для `{uid}` заблокированы {until_txt}\nПричина: {reason}", parse_mode="Markdown")
+    await message.answer(f"🚫 Игра/игры `{game}` для `{target}` (id `{uid}`) заблокированы {until_txt}\nПричина: {reason}", parse_mode="Markdown")
 
 
 @dp.message(Command("unban_game"))
@@ -2905,11 +3185,11 @@ async def cmd_unban_game(message: types.Message):
     if message.from_user.id != ADMIN_TELEGRAM_ID: return
     args = message.text.split()
     if len(args) < 3:
-        return await message.answer("Формат: `/unban_game <game|all> <user_id|all>`", parse_mode="Markdown")
+        return await message.answer("Формат: `/unban_game <game|all> <@username|id|all>`", parse_mode="Markdown")
     game = args[1].lower()
-    target = args[2].lower()
+    target = args[2]
 
-    if target == "all":
+    if target.lower() == "all":
         if game == "all":
             await set_setting("games_disabled", {})
         else:
@@ -2920,16 +3200,16 @@ async def cmd_unban_game(message: types.Message):
         await message.answer(f"✅ Глобальная блокировка игры `{game}` снята", parse_mode="Markdown")
         return
 
-    try:
-        uid = int(target)
-    except: return await message.answer("❌ user_id должен быть числом или `all`")
+    uid = await resolve_user(target)
+    if not uid:
+        return await message.answer(f"❌ Не нашёл пользователя `{target}`", parse_mode="Markdown")
 
     async with db_pool.acquire() as conn:
         if game == "all":
             await conn.execute("DELETE FROM user_restrictions WHERE user_id = $1 AND restriction = ANY($2::text[])", uid, list(GAMES_LIST))
         else:
             await conn.execute("DELETE FROM user_restrictions WHERE user_id = $1 AND restriction = $2", uid, game)
-    await message.answer(f"✅ Игра `{game}` для `{uid}` разблокирована", parse_mode="Markdown")
+    await message.answer(f"✅ Игра `{game}` для `{target}` (id `{uid}`) разблокирована", parse_mode="Markdown")
 
 
 @dp.message(Command("ban_user"))
@@ -2937,10 +3217,11 @@ async def cmd_ban_user(message: types.Message):
     if message.from_user.id != ADMIN_TELEGRAM_ID: return
     args = message.text.split(maxsplit=3)
     if len(args) < 2:
-        return await message.answer("Формат: `/ban_user <user_id> [days] [reason]`", parse_mode="Markdown")
-    try:
-        uid = int(args[1])
-    except: return await message.answer("❌ user_id должен быть числом")
+        return await message.answer("Формат: `/ban_user <@username|id> [days] [reason]`", parse_mode="Markdown")
+    target = args[1]
+    uid = await resolve_user(target)
+    if not uid:
+        return await message.answer(f"❌ Не нашёл пользователя `{target}`", parse_mode="Markdown")
     days = _parse_duration_days(args[2]) if len(args) >= 3 else None
     reason = args[3] if len(args) >= 4 else "Решение администрации"
     until = datetime.now() + timedelta(days=days) if days else None
@@ -2954,7 +3235,7 @@ async def cmd_ban_user(message: types.Message):
             """, uid, r, until, reason)
 
     until_txt = f"до {until.strftime('%Y-%m-%d %H:%M')}" if until else "навсегда"
-    await message.answer(f"🚫 Пользователь `{uid}` заблокирован {until_txt}\nВывод + все игры\nПричина: {reason}", parse_mode="Markdown")
+    await message.answer(f"🚫 Пользователь `{target}` (id `{uid}`) заблокирован {until_txt}\nВывод + все игры\nПричина: {reason}", parse_mode="Markdown")
 
 
 @dp.message(Command("unban_user"))
@@ -2962,13 +3243,14 @@ async def cmd_unban_user(message: types.Message):
     if message.from_user.id != ADMIN_TELEGRAM_ID: return
     args = message.text.split()
     if len(args) < 2:
-        return await message.answer("Формат: `/unban_user <user_id>`", parse_mode="Markdown")
-    try:
-        uid = int(args[1])
-    except: return await message.answer("❌ user_id должен быть числом")
+        return await message.answer("Формат: `/unban_user <@username|id>`", parse_mode="Markdown")
+    target = args[1]
+    uid = await resolve_user(target)
+    if not uid:
+        return await message.answer(f"❌ Не нашёл пользователя `{target}`", parse_mode="Markdown")
     async with db_pool.acquire() as conn:
         await conn.execute("DELETE FROM user_restrictions WHERE user_id = $1", uid)
-    await message.answer(f"✅ Пользователь `{uid}` разблокирован полностью", parse_mode="Markdown")
+    await message.answer(f"✅ Пользователь `{target}` (id `{uid}`) разблокирован полностью", parse_mode="Markdown")
 
 
 @dp.message(Command("restrictions"))
@@ -2976,10 +3258,11 @@ async def cmd_restrictions(message: types.Message):
     if message.from_user.id != ADMIN_TELEGRAM_ID: return
     args = message.text.split()
     if len(args) < 2:
-        return await message.answer("Формат: `/restrictions <user_id>`", parse_mode="Markdown")
-    try:
-        uid = int(args[1])
-    except: return await message.answer("❌ user_id должен быть числом")
+        return await message.answer("Формат: `/restrictions <@username|id>`", parse_mode="Markdown")
+    target = args[1]
+    uid = await resolve_user(target)
+    if not uid:
+        return await message.answer(f"❌ Не нашёл пользователя `{target}`", parse_mode="Markdown")
 
     async with db_pool.acquire() as conn:
         rows = await conn.fetch("""
@@ -2989,9 +3272,9 @@ async def cmd_restrictions(message: types.Message):
         """, uid)
 
     if not rows:
-        return await message.answer(f"✅ У `{uid}` нет активных ограничений", parse_mode="Markdown")
+        return await message.answer(f"✅ У `{target}` (id `{uid}`) нет активных ограничений", parse_mode="Markdown")
 
-    lines = [f"🚫 **Ограничения `{uid}`:**\n"]
+    lines = [f"🚫 **Ограничения `{target}` (id `{uid}`):**\n"]
     for r in rows:
         until = r['until']
         until_txt = "навсегда" if not until else until.strftime('%Y-%m-%d %H:%M')
