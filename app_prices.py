@@ -50,6 +50,7 @@ FALLBACK_PRICES = {
 # NFT-призы задаются только slug'ом + chance, цена/имя/картинка подставляются
 # из gift_prices (актуально) и формулы fragment.com/file/gifts/{slug}/original.webp.
 # GRAM-призы — name/price/chance как есть.
+# promo_only: True — кейс виден/доступен только по промокоду типа case_unlock.
 CASE_DEFS = [
     {"id": "free", "name": "Free Case", "price": 0.0, "chest": "free",
      "bg": "linear-gradient(160deg,#1e2a4a,#070a0f)",
@@ -137,6 +138,64 @@ CASE_DEFS = [
          {"type": "nft", "slug": "resistancedog",   "chance": 0.5},
          {"type": "nft", "slug": "intelligencecup", "chance": 0.2},
          {"type": "nft", "slug": "plushpepe",       "chance": 0.1},
+     ]},
+    # ===== НОВЫЕ КЕЙСЫ (перенос из deepseek-макета) =====
+    {"id": "romantic", "name": "Romantic Case", "price": 2.0, "chest": "romantic",
+     "bg": "linear-gradient(160deg,#4a1028,#070a0f)",
+     "prizes": [
+         {"type": "ton", "name": "0.6 GRAM", "price": 0.6, "chance": 54},
+         {"type": "ton", "name": "2 GRAM",   "price": 2.0, "chance": 37},
+         {"type": "ton", "name": "10 GRAM",  "price": 10.0,"chance": 7.5},
+         {"type": "nft", "slug": "cupidcharm",   "chance": 0.7},
+         {"type": "nft", "slug": "trappedheart", "chance": 0.5},
+         {"type": "nft", "slug": "lovepotion",   "chance": 0.2},
+         {"type": "nft", "slug": "eternalrose",  "chance": 0.1},
+     ]},
+    {"id": "crypto", "name": "Crypto Case", "price": 3.0, "chest": "crypto",
+     "bg": "linear-gradient(160deg,#0f2440,#070a0f)",
+     "prizes": [
+         {"type": "ton", "name": "1 GRAM",   "price": 1.0, "chance": 54},
+         {"type": "ton", "name": "3 GRAM",   "price": 3.0, "chance": 37},
+         {"type": "ton", "name": "15 GRAM",  "price": 15.0,"chance": 7.5},
+         {"type": "nft", "slug": "heroichelmet", "chance": 0.7},
+         {"type": "nft", "slug": "signetring",   "chance": 0.5},
+         {"type": "nft", "slug": "swisswatch",   "chance": 0.2},
+         {"type": "nft", "slug": "electricskull","chance": 0.1},
+     ]},
+    {"id": "minecraft", "name": "Minecraft Case", "price": 1.5, "chest": "minecraft",
+     "bg": "linear-gradient(160deg,#1f3a14,#070a0f)",
+     "prizes": [
+         {"type": "ton", "name": "0.5 GRAM", "price": 0.5, "chance": 50},
+         {"type": "ton", "name": "1.5 GRAM", "price": 1.5, "chance": 38},
+         {"type": "ton", "name": "6 GRAM",   "price": 6.0, "chance": 8},
+         {"type": "nft", "slug": "artisanbrick","chance": 0.7},
+         {"type": "nft", "slug": "mightyarm",    "chance": 0.5},
+         {"type": "nft", "slug": "toybear",      "chance": 0.2},
+         {"type": "nft", "slug": "rarebird",     "chance": 0.1},
+     ]},
+    {"id": "nether", "name": "Nether Case", "price": 5.0, "chest": "nether",
+     "bg": "linear-gradient(160deg,#3a1414,#070a0f)",
+     "prizes": [
+         {"type": "ton", "name": "1.5 GRAM", "price": 1.5, "chance": 54},
+         {"type": "ton", "name": "5 GRAM",   "price": 5.0, "chance": 37},
+         {"type": "ton", "name": "25 GRAM",  "price": 25.0,"chance": 7.5},
+         {"type": "nft", "slug": "electricskull","chance": 0.7},
+         {"type": "nft", "slug": "voodoodoll",    "chance": 0.5},
+         {"type": "nft", "slug": "khabibspapakha","chance": 0.2},
+         {"type": "nft", "slug": "heroichelmet",  "chance": 0.1},
+     ]},
+    # ===== ПРОМО-КЕЙС (только по промокоду case_unlock) =====
+    {"id": "promo", "name": "Promo Case", "price": 1.0, "chest": "crypto",
+     "promo_only": True,
+     "bg": "linear-gradient(160deg,#0f2440,#070a0f)",
+     "prizes": [
+         {"type": "ton", "name": "0.5 GRAM", "price": 0.5, "chance": 50},
+         {"type": "ton", "name": "2 GRAM",   "price": 2.0, "chance": 35},
+         {"type": "ton", "name": "10 GRAM",  "price": 10.0,"chance": 10},
+         {"type": "nft", "slug": "durovsglasses", "chance": 2.5},
+         {"type": "nft", "slug": "heartlocket",   "chance": 1.5},
+         {"type": "nft", "slug": "resistancedog", "chance": 0.7},
+         {"type": "nft", "slug": "plushpepe",     "chance": 0.3},
      ]},
 ]
 

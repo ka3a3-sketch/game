@@ -16,7 +16,7 @@ from aiohttp import web
 
 import app_state as st
 import app_db as db
-from app_prices import FALLBACK_PRICES  # не используется напрямую, но оставим для единообразия
+from app_prices import FALLBACK_PRICES
 
 
 # ===== MIDDLEWARE =====
@@ -63,6 +63,7 @@ async def api_get_balance(request):
     result["withdrawable"] = max(
         0.0, float(result["balance"]) - float(result["wager_needed"])
     )
+    result["is_admin"] = (int(user_id) == int(st.ADMIN_TELEGRAM_ID))
     result["restrictions"] = {
         "withdraw_blocked": await db.has_restriction(user_id, "withdraw"),
         "games_blocked": await db.has_restriction(user_id, "games"),
@@ -529,7 +530,9 @@ async def api_daily_claim(request):
         "amount": st.DAILY_AMOUNT,
         "new_balance": new_bal,
     })
-	# ===== LEVEL =====
+
+
+# ===== LEVEL =====
 
 async def api_level_info(request):
     user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
@@ -715,11 +718,15 @@ async def api_promo_activate(request):
         amt = float(promo["amount"])
         new_bal = await db.update_balance(user_id, amt, is_demo=False)
         return web.json_response({
-            "status": "success",
-            "type": "balance",
-            "amount": amt,
-            "new_balance": new_bal,
+            "status": "success", "type": "balance",
+            "amount": amt, "new_balance": new_bal,
             "message": f"Зачислено {amt} GRAM",
+        })
+    elif promo["type"] == "case_unlock":
+        return web.json_response({
+            "status": "success", "type": "case_unlock",
+            "case_id": promo["case_id"] or "promo",
+            "message": f"Кейс {promo['case_id'] or 'promo'} разблокирован",
         })
     else:
         pct = float(promo["bonus_pct"])
@@ -729,8 +736,7 @@ async def api_promo_activate(request):
                 pct, user_id
             )
         return web.json_response({
-            "status": "success",
-            "type": "deposit_bonus",
+            "status": "success", "type": "deposit_bonus",
             "bonus_pct": pct,
             "message": f"Бонус +{pct}% на следующий депозит активирован",
         })

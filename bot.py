@@ -108,6 +108,9 @@ def setup_routes(app: web.Application):
     r.add_post("/api/cases/open", api_games.api_cases_open)
     r.add_post("/api/cases/history", api_games.api_cases_history)
 
+    # админ-логи кейсов (новое)
+    r.add_post("/api/admin/cases_logs", api_games.api_admin_cases_logs)
+
 
 # ===== MAIN =====
 

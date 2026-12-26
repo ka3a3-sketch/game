@@ -51,6 +51,7 @@ async def init_db():
             ("ALTER TABLE users ADD COLUMN IF NOT EXISTS level INT DEFAULT 1", "ADD users.level"),
             ("ALTER TABLE users ADD COLUMN IF NOT EXISTS total_wagered DOUBLE PRECISION DEFAULT 0", "ADD users.total_wagered"),
             ("ALTER TABLE users ADD COLUMN IF NOT EXISTS total_deposited DOUBLE PRECISION DEFAULT 0", "ADD users.total_deposited"),
+            ("ALTER TABLE users ADD COLUMN IF NOT EXISTS created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP", "ADD users.created_at"),
         ]:
             await _safe_migrate(conn, sql, name)
 
@@ -124,6 +125,13 @@ async def init_db():
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """, "CREATE promo_codes")
+
+        # ===== PROMO CASE columns =====
+        await _safe_migrate(conn, "ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS case_id TEXT", "ADD promo_codes.case_id")
+        await _safe_migrate(conn, "ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS req_deposit DOUBLE PRECISION DEFAULT 0", "ADD promo_codes.req_deposit")
+        await _safe_migrate(conn, "ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS req_deposit_days INT DEFAULT 30", "ADD promo_codes.req_deposit_days")
+        await _safe_migrate(conn, "ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS req_refs INT DEFAULT 0", "ADD promo_codes.req_refs")
+        await _safe_migrate(conn, "ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS req_refs_days INT DEFAULT 30", "ADD promo_codes.req_refs_days")
 
         await _safe_migrate(conn, """
             CREATE TABLE IF NOT EXISTS promo_activations (

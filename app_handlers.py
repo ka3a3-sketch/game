@@ -468,7 +468,9 @@ async def cmd_resetuser(message: types.Message):
         f"✅ Сброшено для `{target}` (id `{uid}`): {res}",
         parse_mode="Markdown"
     )
-	# ===== PROMO =====
+
+
+# ===== PROMO =====
 
 @st.dp.message(Command("promo"))
 async def cmd_promo_help(message: types.Message):
@@ -478,6 +480,7 @@ async def cmd_promo_help(message: types.Message):
         "🛠 **Промокоды**\n\n"
         "`/promo_create CODE balance 100 [max_uses] [days]`\n"
         "`/promo_create CODE bonus 25 [max_uses] [days]`\n"
+        "`/promo_case CODE req_deposit dep_days req_refs refs_days [max_uses] [days]` — промо-кейс\n"
         "`/promo_list`, `/promo_delete CODE`",
         parse_mode="Markdown"
     )
@@ -528,6 +531,62 @@ async def cmd_promo_create(message: types.Message):
         await message.answer(f"❌ Ошибка: {e}")
 
 
+@st.dp.message(Command("promo_case"))
+async def cmd_promo_case(message: types.Message):
+    if message.from_user.id != st.ADMIN_TELEGRAM_ID:
+        return
+    args = message.text.split()
+    if len(args) < 6:
+        return await message.answer(
+            "Формат: `/promo_case CODE req_deposit dep_days req_refs refs_days [max_uses] [days]`\n"
+            "Пример: `/promo_case PROMO1 5 30 3 30 100 7`\n"
+            "— депозит ≥5 GRAM за 30 дн., ≥3 реф. за 30 дн., макс 100 активаций, срок 7 дн.",
+            parse_mode="Markdown"
+        )
+    try:
+        code = args[1].strip().upper()
+        req_dep = float(args[2].replace(",", "."))
+        dep_days = int(args[3])
+        req_refs = int(args[4])
+        refs_days = int(args[5])
+        max_uses = int(args[6]) if len(args) >= 7 and int(args[6]) > 0 else None
+        expires_days = int(args[7]) if len(args) >= 8 and int(args[7]) > 0 else 0
+    except Exception as e:
+        return await message.answer(f"❌ Ошибка парсинга: {e}")
+
+    async with st.db_pool.acquire() as conn:
+        if expires_days > 0:
+            await conn.execute("""
+                INSERT INTO promo_codes (code, type, case_id, req_deposit, req_deposit_days,
+                                         req_refs, req_refs_days, max_uses, created_by, expires_at)
+                VALUES ($1,'case_unlock','promo',$2,$3,$4,$5,$6,$7, NOW() + ($8 || ' days')::interval)
+                ON CONFLICT (code) DO UPDATE SET
+                    type='case_unlock', case_id='promo',
+                    req_deposit=EXCLUDED.req_deposit, req_deposit_days=EXCLUDED.req_deposit_days,
+                    req_refs=EXCLUDED.req_refs, req_refs_days=EXCLUDED.req_refs_days,
+                    max_uses=EXCLUDED.max_uses, is_active=TRUE, used_count=0,
+                    expires_at=EXCLUDED.expires_at
+            """, code, req_dep, dep_days, req_refs, refs_days, max_uses, message.from_user.id, str(expires_days))
+        else:
+            await conn.execute("""
+                INSERT INTO promo_codes (code, type, case_id, req_deposit, req_deposit_days,
+                                         req_refs, req_refs_days, max_uses, created_by, expires_at)
+                VALUES ($1,'case_unlock','promo',$2,$3,$4,$5,$6,$7, NULL)
+                ON CONFLICT (code) DO UPDATE SET
+                    type='case_unlock', case_id='promo',
+                    req_deposit=EXCLUDED.req_deposit, req_deposit_days=EXCLUDED.req_deposit_days,
+                    req_refs=EXCLUDED.req_refs, req_refs_days=EXCLUDED.req_refs_days,
+                    max_uses=EXCLUDED.max_uses, is_active=TRUE, used_count=0,
+                    expires_at=NULL
+            """, code, req_dep, dep_days, req_refs, refs_days, max_uses, message.from_user.id)
+
+    await message.answer(
+        f"✅ Промокод `{code}` для промо-кейса создан.\n"
+        f"Условия: депозит ≥ {req_dep} GRAM за {dep_days} дн., рефералов ≥ {req_refs} за {refs_days} дн.",
+        parse_mode="Markdown"
+    )
+
+
 @st.dp.message(Command("promo_list"))
 async def cmd_promo_list(message: types.Message):
     if message.from_user.id != st.ADMIN_TELEGRAM_ID:
@@ -539,7 +598,12 @@ async def cmd_promo_list(message: types.Message):
     now_ts = time.time()
     lines = ["📋 **Промокоды:**\n"]
     for r in rows:
-        val = f"{r['amount']} GRAM" if r["type"] == "balance" else f"+{r['bonus_pct']}%"
+        if r["type"] == "balance":
+            val = f"{r['amount']} GRAM"
+        elif r["type"] == "case_unlock":
+            val = f"case:{r['case_id'] or 'promo'} (деп {r['req_deposit'] or 0}/{r['req_deposit_days'] or 30}д, реф {r['req_refs'] or 0}/{r['req_refs_days'] or 30}д)"
+        else:
+            val = f"+{r['bonus_pct']}%"
         uses = f"{r['used_count']}/{r['max_uses']}" if r["max_uses"] else f"{r['used_count']}/∞"
         exp_str = "♾" if not r["expires_at"] else ("⏰" if r["expires_at"].timestamp() < now_ts else "⏳")
         active = "🟢" if r["is_active"] else "🔴"
@@ -675,6 +739,11 @@ async def cmd_admin_help(message: types.Message):
         "`/resetuser <@username|id>` — сбросить wager/ref/bonus\n"
         "`/pending_withdraws` — pending-заявки на вывод\n"
         "`/active_games` — активные игры\n\n"
+        "**Промокоды:**\n"
+        "`/promo` — справка\n"
+        "`/promo_create CODE balance|bonus VALUE [max_uses] [days]`\n"
+        "`/promo_case CODE req_deposit dep_days req_refs refs_days [max_uses] [days]`\n"
+        "`/promo_list`, `/promo_delete CODE`\n\n"
         "**Рассылка / статистика:**\n"
         "`/broadcast <текст>` или реплаем — рассылка всем\n"
         "`/stats` — общая статистика\n"

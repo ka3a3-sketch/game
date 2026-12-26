@@ -1,7 +1,7 @@
 # --- START OF FILE app_api_games.py ---
 """
 HTTP API: игры (mines, upgrade, escape, reis, crash, dice, giftwheel,
-plinko, cow) + новый режим cases.
+plinko, cow) + новый режим cases + промо-кейс + админ-логи кейсов.
 """
 import time
 import math
@@ -593,7 +593,6 @@ async def api_dice_ladder_cashout(request):
 # ===== GIFTWHEEL =====
 
 async def api_giftwheel_prices(request):
-    # Фоново обновляем, если давно не обновляли
     try:
         async with st.db_pool.acquire() as conn:
             last = await conn.fetchval("SELECT MAX(updated_at) FROM gift_prices")
@@ -924,7 +923,39 @@ def _case_prize_full(p, price_map):
     }
 
 
+async def _promo_case_conditions(user_id, act):
+    """Считает условия промо-кейса для юзера. Возвращает список {label, have, need, days, ok}."""
+    async with st.db_pool.acquire() as conn:
+        dep = 0.0
+        req_dep = float(act["req_deposit"] or 0)
+        dep_days = int(act["req_deposit_days"] or 30)
+        if req_dep > 0:
+            dep = await conn.fetchval("""
+                SELECT COALESCE(SUM(amount), 0) FROM deposits
+                WHERE user_id = $1 AND created_at >= NOW() - ($2 || ' days')::interval
+            """, int(user_id), str(dep_days)) or 0
+
+        refs = 0
+        req_refs = int(act["req_refs"] or 0)
+        refs_days = int(act["req_refs_days"] or 30)
+        if req_refs > 0:
+            refs = await conn.fetchval("""
+                SELECT COUNT(*) FROM users
+                WHERE referrer_id = $1 AND created_at >= NOW() - ($2 || ' days')::interval
+            """, int(user_id), str(refs_days)) or 0
+
+    return [
+        {"label": "Депозит", "have": float(dep), "need": req_dep,
+         "days": dep_days, "ok": float(dep) >= req_dep},
+        {"label": "Рефералы", "have": int(refs), "need": req_refs,
+         "days": refs_days, "ok": int(refs) >= req_refs},
+    ]
+
+
 async def api_cases_list(request):
+    user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
+    user_id = user_data.get("id") if user_data else None
+
     async with st.db_pool.acquire() as conn:
         rows = await conn.fetch("SELECT slug, name, price FROM gift_prices")
     price_map = {r["slug"]: r for r in rows}
@@ -932,13 +963,33 @@ async def api_cases_list(request):
     out = []
     for c in CASE_DEFS:
         prizes = [_case_prize_full(p, price_map) for p in c["prizes"]]
+
+        if c.get("promo_only"):
+            if not user_id:
+                continue
+            async with st.db_pool.acquire() as conn:
+                act = await conn.fetchrow("""
+                    SELECT p.req_deposit, p.req_deposit_days, p.req_refs, p.req_refs_days
+                    FROM promo_activations pa
+                    JOIN promo_codes p ON p.code = pa.code
+                    WHERE pa.user_id = $1 AND p.case_id = $2 AND p.type = 'case_unlock'
+                    LIMIT 1
+                """, int(user_id), c["id"])
+            if not act:
+                continue
+            conditions = await _promo_case_conditions(int(user_id), act)
+            out.append({
+                "id": c["id"], "name": c["name"], "price": c["price"],
+                "chest": c["chest"], "bg": c["bg"], "prizes": prizes,
+                "promo_only": True, "unlocked": True,
+                "conditions": conditions,
+                "conditions_met": all(x["ok"] for x in conditions),
+            })
+            continue
+
         out.append({
-            "id": c["id"],
-            "name": c["name"],
-            "price": c["price"],
-            "chest": c["chest"],
-            "bg": c["bg"],
-            "prizes": prizes,
+            "id": c["id"], "name": c["name"], "price": c["price"],
+            "chest": c["chest"], "bg": c["bg"], "prizes": prizes,
         })
     return web.json_response({"cases": out})
 
@@ -963,6 +1014,25 @@ async def api_cases_open(request):
     case = next((c for c in CASE_DEFS if c["id"] == case_id), None)
     if not case:
         return web.json_response({"error": "Кейс не найден"}, status=400)
+
+    # ===== Промо-кейс: проверка активации + условий =====
+    if case.get("promo_only"):
+        async with st.db_pool.acquire() as conn:
+            act = await conn.fetchrow("""
+                SELECT p.req_deposit, p.req_deposit_days, p.req_refs, p.req_refs_days
+                FROM promo_activations pa
+                JOIN promo_codes p ON p.code = pa.code
+                WHERE pa.user_id = $1 AND p.case_id = $2 AND p.type = 'case_unlock'
+                LIMIT 1
+            """, int(user_id), case["id"])
+        if not act:
+            return web.json_response({"error": "Кейс доступен только по промокоду"}, status=403)
+        conditions = await _promo_case_conditions(int(user_id), act)
+        if not all(x["ok"] for x in conditions):
+            unmet = [f"{x['label']}: {x['have']:.2f}/{x['need']}" for x in conditions if not x["ok"]]
+            return web.json_response(
+                {"error": "Условия не выполнены: " + ", ".join(unmet)}, status=403
+            )
 
     async with st.db_pool.acquire() as conn:
         rows = await conn.fetch("SELECT slug, name, price FROM gift_prices")
@@ -1043,3 +1113,26 @@ async def api_cases_history(request):
             d["img"] = None
         out.append(d)
     return web.json_response({"history": out})
+
+
+# ===== АДМИН-ЛОГИ КЕЙСОВ (новое) =====
+
+async def api_admin_cases_logs(request):
+    user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data or int(user_data.get("id", 0)) != int(st.ADMIN_TELEGRAM_ID):
+        return web.json_response({"error": "Forbidden"}, status=403)
+    async with st.db_pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT user_id, case_id, case_name, prize_name, prize_price, prize_type, gift_slug, created_at
+            FROM case_openings ORDER BY id DESC LIMIT 100
+        """)
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["created_at"] = r["created_at"].isoformat() if r["created_at"] else None
+        if d.get("prize_type") == "nft" and d.get("gift_slug"):
+            d["img"] = f"https://fragment.com/file/gifts/{d['gift_slug']}/original.webp"
+        else:
+            d["img"] = None
+        out.append(d)
+    return web.json_response({"logs": out})
