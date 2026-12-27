@@ -700,7 +700,7 @@ async def cmd_task_delete(message: types.Message):
 
 # ===== ADMIN RESTRICTIONS =====
 
-GAMES_LIST = ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow")
+GAMES_LIST = ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow", "cases")
 
 
 def _parse_duration_days(arg):
