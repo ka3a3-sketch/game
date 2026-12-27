@@ -67,8 +67,8 @@ async def api_get_balance(request):
     result["restrictions"] = {
         "withdraw_blocked": await db.has_restriction(user_id, "withdraw"),
         "games_blocked": await db.has_restriction(user_id, "games"),
-        "blocked_games": [
-            g for g in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow")
+                "blocked_games": [
+            g for g in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow", "cases")
             if await db.is_game_disabled(g) or await db.has_restriction(user_id, g)
         ],
     }
