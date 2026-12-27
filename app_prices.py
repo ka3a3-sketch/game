@@ -184,18 +184,18 @@ CASE_DEFS = [
          {"type": "nft", "slug": "khabibspapakha","chance": 0.2},
          {"type": "nft", "slug": "heroichelmet",  "chance": 0.1},
      ]},
-    # ===== ПРОМО-КЕЙС (только по промокоду case_unlock) =====
-    {"id": "promo", "name": "Promo Case", "price": 1.0, "chest": "crypto",
+       # ===== ПРОМО-КЕЙС (только по промокоду, бесплатный, 1 открытие) =====
+    {"id": "promo", "name": "Promo Case", "price": 0.0, "chest": "crypto",
      "promo_only": True,
      "bg": "linear-gradient(160deg,#0f2440,#070a0f)",
      "prizes": [
-         {"type": "ton", "name": "0.5 GRAM", "price": 0.5, "chance": 50},
-         {"type": "ton", "name": "2 GRAM",   "price": 2.0, "chance": 35},
-         {"type": "ton", "name": "10 GRAM",  "price": 10.0,"chance": 10},
-         {"type": "nft", "slug": "durovsglasses", "chance": 2.5},
-         {"type": "nft", "slug": "heartlocket",   "chance": 1.5},
-         {"type": "nft", "slug": "resistancedog", "chance": 0.7},
-         {"type": "nft", "slug": "plushpepe",     "chance": 0.3},
+         {"type": "ton", "name": "0.05 GRAM", "price": 0.05, "chance": 60},
+         {"type": "ton", "name": "0.2 GRAM",  "price": 0.2,  "chance": 30},
+         {"type": "ton", "name": "0.5 GRAM",  "price": 0.5,  "chance": 7},
+         {"type": "nft", "slug": "candycane", "chance": 1.5},
+         {"type": "nft", "slug": "santahat",  "chance": 1.0},
+         {"type": "nft", "slug": "bigyear",   "chance": 0.4},
+         {"type": "nft", "slug": "icecream",  "chance": 0.1},
      ]},
 ]
 
