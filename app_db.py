@@ -479,8 +479,8 @@ async def has_restriction(user_id, restriction):
         return True
     if restriction in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow", "cases", "games"):
         if restriction == "games":
-    restr = await get_user_restrictions(user_id)
-    return "games" in restr
+            restr = await get_user_restrictions(user_id)
+            return "games" in restr
         if await is_game_disabled(restriction):
             return True
         restr = await get_user_restrictions(user_id)
