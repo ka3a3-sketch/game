@@ -262,7 +262,7 @@ async def init_db():
 
         await _safe_migrate(conn, "CREATE INDEX IF NOT EXISTS user_restrictions_until_idx ON user_restrictions(until)", "INDEX user_restrictions.until")
 
-        # ===== CASES (новый режим) =====
+        # ===== CASES =====
         await _safe_migrate(conn, """
             CREATE TABLE IF NOT EXISTS case_openings (
                 id SERIAL PRIMARY KEY,
@@ -277,6 +277,18 @@ async def init_db():
             )
         """, "CREATE case_openings")
         await _safe_migrate(conn, "CREATE INDEX IF NOT EXISTS case_openings_user_idx ON case_openings(user_id)", "INDEX case_openings.user_id")
+
+        # ===== CASES: free 1 раз в день =====
+        await _safe_migrate(conn, """
+            CREATE TABLE IF NOT EXISTS case_daily_opens (
+                id SERIAL PRIMARY KEY,
+                user_id BIGINT NOT NULL,
+                case_id TEXT NOT NULL,
+                opened_date DATE NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(user_id, case_id, opened_date)
+            )
+        """, "CREATE case_daily_opens")
 
     logging.info("[DB] init_db finished")
 
@@ -390,15 +402,25 @@ async def resolve_user(target: str):
         return None
 
 
-# ===== SETTINGS =====
+# ===== SETTINGS (ФИКС JSONB) =====
 
 async def get_settings():
+    """Читает настройки. Обрабатывает старое двойное кодирование строк."""
     if time.time() - st._settings_cache["ts"] < 10:
         return st._settings_cache["data"]
     try:
         async with st.db_pool.acquire() as conn:
             rows = await conn.fetch("SELECT key, value FROM settings")
-        data = {r["key"]: r["value"] for r in rows}
+        data = {}
+        for r in rows:
+            v = r["value"]
+            # Если пришла строка (старый формат json.dumps) — пробуем распарсить
+            if isinstance(v, str):
+                try:
+                    v = json.loads(v)
+                except Exception:
+                    pass
+            data[r["key"]] = v
         st._settings_cache = {"ts": time.time(), "data": data}
         return data
     except Exception:
@@ -406,12 +428,13 @@ async def get_settings():
 
 
 async def set_setting(key, value):
+    """Сохраняет настройку. Передаёт Python-объект напрямую (asyncpg сам кодирует в JSONB)."""
     try:
         async with st.db_pool.acquire() as conn:
             await conn.execute("""
                 INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, NOW())
                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-            """, key, json.dumps(value))
+            """, key, value)
         st._settings_cache["ts"] = 0
         return True
     except Exception as e:
@@ -454,7 +477,7 @@ async def has_restriction(user_id, restriction):
         return True
     if restriction == "withdraw" and await is_withdraw_disabled():
         return True
-    if restriction in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow", "games"):
+    if restriction in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow", "cases", "games"):
         if restriction == "games":
             for g in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow"):
                 if await is_game_disabled(g):

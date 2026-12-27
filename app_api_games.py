@@ -891,7 +891,7 @@ async def api_cow_cash(request):
     })
 
 
-# ===== CASES (новый режим) =====
+# ===== CASES =====
 
 def _case_prize_full(p, price_map):
     if p.get("type") == "nft":
@@ -960,6 +960,20 @@ async def api_cases_list(request):
         rows = await conn.fetch("SELECT slug, name, price FROM gift_prices")
     price_map = {r["slug"]: r for r in rows}
 
+    # ===== free daily check =====
+    free_daily_used = False
+    today_msk = datetime.now(st.MSK_TZ).date()
+    if user_id:
+        try:
+            async with st.db_pool.acquire() as conn:
+                used = await conn.fetchval(
+                    "SELECT 1 FROM case_daily_opens WHERE user_id = $1 AND case_id = 'free' AND opened_date = $2",
+                    int(user_id), today_msk
+                )
+            free_daily_used = bool(used)
+        except Exception:
+            free_daily_used = False
+
     out = []
     for c in CASE_DEFS:
         prizes = [_case_prize_full(p, price_map) for p in c["prizes"]]
@@ -987,10 +1001,14 @@ async def api_cases_list(request):
             })
             continue
 
-        out.append({
+        entry = {
             "id": c["id"], "name": c["name"], "price": c["price"],
             "chest": c["chest"], "bg": c["bg"], "prizes": prizes,
-        })
+        }
+        if c["id"] == "free":
+            entry["daily_limit"] = True
+            entry["daily_used"] = free_daily_used
+        out.append(entry)
     return web.json_response({"cases": out})
 
 
@@ -1002,8 +1020,10 @@ async def api_cases_open(request):
 
     if not st.check_rate_limit(user_id, "cases_open", max_calls=30, window=60):
         return web.json_response({"error": "Слишком много запросов"}, status=429)
-    if await db.has_restriction(user_id, "games"):
-        return web.json_response({"error": "Игра временно недоступна"}, status=403)
+
+    # ===== Проверка блокировки КЕЙСОВ (отдельно от других игр) =====
+    if await db.has_restriction(user_id, "cases"):
+        return web.json_response({"error": "Кейсы временно недоступны"}, status=403)
 
     try:
         data = await request.json()
@@ -1015,11 +1035,25 @@ async def api_cases_open(request):
     if not case:
         return web.json_response({"error": "Кейс не найден"}, status=400)
 
-    # ===== Промо-кейс: проверка активации + условий =====
+    # ===== Free кейс: 1 раз в день =====
+    today_msk = datetime.now(st.MSK_TZ).date()
+    if case["id"] == "free":
+        async with st.db_pool.acquire() as conn:
+            row = await conn.fetchrow("""
+                INSERT INTO case_daily_opens (user_id, case_id, opened_date)
+                VALUES ($1, 'free', $2)
+                ON CONFLICT (user_id, case_id, opened_date) DO NOTHING
+                RETURNING id
+            """, int(user_id), today_msk)
+        if not row:
+            return web.json_response({"error": "Free кейс уже открыт сегодня"}, status=400)
+
+    # ===== Промо-кейс: активация + условия =====
+    promo_code_to_consume = None
     if case.get("promo_only"):
         async with st.db_pool.acquire() as conn:
             act = await conn.fetchrow("""
-                SELECT p.req_deposit, p.req_deposit_days, p.req_refs, p.req_refs_days
+                SELECT pa.code, p.req_deposit, p.req_deposit_days, p.req_refs, p.req_refs_days
                 FROM promo_activations pa
                 JOIN promo_codes p ON p.code = pa.code
                 WHERE pa.user_id = $1 AND p.case_id = $2 AND p.type = 'case_unlock'
@@ -1033,6 +1067,7 @@ async def api_cases_open(request):
             return web.json_response(
                 {"error": "Условия не выполнены: " + ", ".join(unmet)}, status=403
             )
+        promo_code_to_consume = act["code"]
 
     async with st.db_pool.acquire() as conn:
         rows = await conn.fetch("SELECT slug, name, price FROM gift_prices")
@@ -1047,6 +1082,16 @@ async def api_cases_open(request):
     cost = float(case["price"])
     db_user = await db.get_user(user_id)
     if float(db_user["balance"] or 0) < cost:
+        # откат free-отметки при нехватке средств
+        if case["id"] == "free":
+            try:
+                async with st.db_pool.acquire() as conn:
+                    await conn.execute(
+                        "DELETE FROM case_daily_opens WHERE user_id=$1 AND case_id='free' AND opened_date=$2",
+                        int(user_id), today_msk
+                    )
+            except Exception:
+                pass
         return web.json_response({"error": "Недостаточно средств"}, status=400)
 
     if cost > 0:
@@ -1080,6 +1125,17 @@ async def api_cases_open(request):
             user_id, case["id"], case["name"], chosen["name"],
             chosen["price"], chosen["type"], chosen.get("slug")
         )
+
+    # ===== Промо-кейс: 1 открытие = удаляем активацию =====
+    if promo_code_to_consume:
+        try:
+            async with st.db_pool.acquire() as conn:
+                await conn.execute(
+                    "DELETE FROM promo_activations WHERE code = $1 AND user_id = $2",
+                    promo_code_to_consume, int(user_id)
+                )
+        except Exception as e:
+            logging.error(f"[CASES] consume promo failed: {e}")
 
     fresh = await db.get_user(user_id)
     return web.json_response({
@@ -1115,7 +1171,7 @@ async def api_cases_history(request):
     return web.json_response({"history": out})
 
 
-# ===== АДМИН-ЛОГИ КЕЙСОВ (новое) =====
+# ===== АДМИН-ЛОГИ КЕЙСОВ =====
 
 async def api_admin_cases_logs(request):
     user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
