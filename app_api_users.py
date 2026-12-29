@@ -2,6 +2,7 @@
 """
 HTTP API (часть 1): middleware, health, balance, deposit, withdraw,
 рефералы, ежедневный бонус. Плюс утилиты для депозита (BOC/TonAPI).
+Задания (юзер + админ).
 """
 import asyncio
 import time
@@ -67,8 +68,8 @@ async def api_get_balance(request):
     result["restrictions"] = {
         "withdraw_blocked": await db.has_restriction(user_id, "withdraw"),
         "games_blocked": await db.has_restriction(user_id, "games"),
-                "blocked_games": [
-            g for g in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow", "cases")
+        "blocked_games": [
+            g for g in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow")
             if await db.is_game_disabled(g) or await db.has_restriction(user_id, g)
         ],
     }
@@ -742,7 +743,7 @@ async def api_promo_activate(request):
         })
 
 
-# ===== TASKS =====
+# ===== TASKS (USER) =====
 
 async def api_tasks_list(request):
     user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
@@ -857,6 +858,210 @@ async def api_tasks_claim(request):
     reward = float(task["reward"])
     new_bal = await db.update_balance(user_id, reward, is_demo=False)
     return web.json_response({"status": "success", "reward": reward, "new_balance": new_bal})
+
+
+# ===== ADMIN TASKS =====
+
+TASK_TYPES = ("simple", "link", "channel", "bot")
+
+
+def _is_admin(user_data):
+    return bool(user_data) and int(user_data.get("id", 0)) == int(st.ADMIN_TELEGRAM_ID)
+
+
+def _validate_task_payload(data):
+    """Возвращает (ok, error_text, clean_dict)."""
+    if not isinstance(data, dict):
+        return False, "Invalid params", None
+
+    title = (data.get("title") or "").strip()
+    if not title:
+        return False, "title не может быть пустым", None
+
+    description = (data.get("description") or "").strip()
+
+    try:
+        reward = float(data.get("reward", 0))
+    except Exception:
+        return False, "reward должен быть числом", None
+    if reward <= 0:
+        return False, "reward должен быть > 0", None
+
+    task_type = str(data.get("task_type", "simple") or "simple").strip().lower()
+    if task_type not in TASK_TYPES:
+        return False, f"task_type должен быть одним из: {', '.join(TASK_TYPES)}", None
+
+    link = data.get("link")
+    if link is not None:
+        link = str(link).strip()
+        if link == "":
+            link = None
+
+    is_active = data.get("is_active", True)
+    if isinstance(is_active, str):
+        is_active = is_active.strip().lower() in ("1", "true", "yes", "on")
+    is_active = bool(is_active)
+
+    return True, None, {
+        "title": title,
+        "description": description,
+        "reward": reward,
+        "link": link,
+        "task_type": task_type,
+        "is_active": is_active,
+    }
+
+
+async def api_admin_tasks_list(request):
+    user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
+    if not _is_admin(user_data):
+        return web.json_response({"error": "Forbidden"}, status=403)
+
+    async with st.db_pool.acquire() as conn:
+        rows = await conn.fetch("""
+            SELECT id, title, description, reward, link, task_type, is_active, created_at
+            FROM tasks
+            ORDER BY id DESC
+        """)
+
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["created_at"] = r["created_at"].isoformat() if r["created_at"] else None
+        out.append(d)
+    return web.json_response({"tasks": out})
+
+
+async def api_admin_tasks_create(request):
+    user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
+    if not _is_admin(user_data):
+        return web.json_response({"error": "Forbidden"}, status=403)
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid params"}, status=400)
+
+    ok, err, clean = _validate_task_payload(data)
+    if not ok:
+        return web.json_response({"error": err}, status=400)
+
+    async with st.db_pool.acquire() as conn:
+        row = await conn.fetchrow("""
+            INSERT INTO tasks (title, description, reward, link, task_type, is_active)
+            VALUES ($1, $2, $3, $4, $5, $6)
+            RETURNING id, title, description, reward, link, task_type, is_active, created_at
+        """, clean["title"], clean["description"], clean["reward"],
+            clean["link"], clean["task_type"], clean["is_active"])
+
+    d = dict(row)
+    d["created_at"] = row["created_at"].isoformat() if row["created_at"] else None
+    return web.json_response({"status": "success", "task": d})
+
+
+async def api_admin_tasks_update(request):
+    user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
+    if not _is_admin(user_data):
+        return web.json_response({"error": "Forbidden"}, status=403)
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid params"}, status=400)
+
+    try:
+        task_id = int(data.get("id", 0))
+    except Exception:
+        return web.json_response({"error": "Invalid params: id"}, status=400)
+    if task_id <= 0:
+        return web.json_response({"error": "Invalid params: id"}, status=400)
+
+    ok, err, clean = _validate_task_payload(data)
+    if not ok:
+        return web.json_response({"error": err}, status=400)
+
+    async with st.db_pool.acquire() as conn:
+        exists = await conn.fetchval("SELECT 1 FROM tasks WHERE id = $1", task_id)
+        if not exists:
+            return web.json_response({"error": "Задание не найдено"}, status=404)
+
+        row = await conn.fetchrow("""
+            UPDATE tasks
+            SET title = $2, description = $3, reward = $4,
+                link = $5, task_type = $6, is_active = $7
+            WHERE id = $1
+            RETURNING id, title, description, reward, link, task_type, is_active, created_at
+        """, task_id, clean["title"], clean["description"], clean["reward"],
+            clean["link"], clean["task_type"], clean["is_active"])
+
+    d = dict(row)
+    d["created_at"] = row["created_at"].isoformat() if row["created_at"] else None
+    return web.json_response({"status": "success", "task": d})
+
+
+async def api_admin_tasks_toggle(request):
+    user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
+    if not _is_admin(user_data):
+        return web.json_response({"error": "Forbidden"}, status=403)
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid params"}, status=400)
+
+    try:
+        task_id = int(data.get("id", 0))
+    except Exception:
+        return web.json_response({"error": "Invalid params: id"}, status=400)
+    if task_id <= 0:
+        return web.json_response({"error": "Invalid params: id"}, status=400)
+
+    is_active = data.get("is_active", True)
+    if isinstance(is_active, str):
+        is_active = is_active.strip().lower() in ("1", "true", "yes", "on")
+    is_active = bool(is_active)
+
+    async with st.db_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            "UPDATE tasks SET is_active = $2 WHERE id = $1 "
+            "RETURNING id, title, description, reward, link, task_type, is_active, created_at",
+            task_id, is_active
+        )
+        if not row:
+            return web.json_response({"error": "Задание не найдено"}, status=404)
+
+    d = dict(row)
+    d["created_at"] = row["created_at"].isoformat() if row["created_at"] else None
+    return web.json_response({"status": "success", "task": d})
+
+
+async def api_admin_tasks_delete(request):
+    user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
+    if not _is_admin(user_data):
+        return web.json_response({"error": "Forbidden"}, status=403)
+
+    try:
+        data = await request.json()
+    except Exception:
+        return web.json_response({"error": "Invalid params"}, status=400)
+
+    try:
+        task_id = int(data.get("id", 0))
+    except Exception:
+        return web.json_response({"error": "Invalid params: id"}, status=400)
+    if task_id <= 0:
+        return web.json_response({"error": "Invalid params: id"}, status=400)
+
+    async with st.db_pool.acquire() as conn:
+        exists = await conn.fetchval("SELECT 1 FROM tasks WHERE id = $1", task_id)
+        if not exists:
+            return web.json_response({"error": "Задание не найдено"}, status=404)
+
+        await conn.execute("DELETE FROM task_clicks WHERE task_id = $1", task_id)
+        await conn.execute("DELETE FROM task_completions WHERE task_id = $1", task_id)
+        await conn.execute("DELETE FROM tasks WHERE id = $1", task_id)
+
+    return web.json_response({"status": "success"})
 
 
 # ===== CHECKS =====

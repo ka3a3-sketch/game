@@ -434,7 +434,7 @@ async def set_setting(key, value):
             await conn.execute("""
                 INSERT INTO settings (key, value, updated_at) VALUES ($1, $2, NOW())
                 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()
-            """, key, json.dumps(value))
+            """, key, value)
         st._settings_cache["ts"] = 0
         return True
     except Exception as e:
@@ -479,6 +479,9 @@ async def has_restriction(user_id, restriction):
         return True
     if restriction in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow", "cases", "games"):
         if restriction == "games":
+            for g in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow"):
+                if await is_game_disabled(g):
+                    return True
             restr = await get_user_restrictions(user_id)
             return "games" in restr
         if await is_game_disabled(restriction):

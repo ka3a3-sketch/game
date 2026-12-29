@@ -55,10 +55,17 @@ def setup_routes(app: web.Application):
     r.add_post("/api/level/upgrade", api_users.api_level_upgrade)
     r.add_post("/api/promo/activate", api_users.api_promo_activate)
 
-    # задания
+    # задания (юзер)
     r.add_post("/api/tasks/list", api_users.api_tasks_list)
     r.add_post("/api/tasks/click", api_users.api_tasks_click)
     r.add_post("/api/tasks/claim", api_users.api_tasks_claim)
+
+    # задания (админ)
+    r.add_post("/api/admin/tasks_list", api_users.api_admin_tasks_list)
+    r.add_post("/api/admin/tasks_create", api_users.api_admin_tasks_create)
+    r.add_post("/api/admin/tasks_update", api_users.api_admin_tasks_update)
+    r.add_post("/api/admin/tasks_toggle", api_users.api_admin_tasks_toggle)
+    r.add_post("/api/admin/tasks_delete", api_users.api_admin_tasks_delete)
 
     # чеки
     r.add_post("/api/checks/create", api_users.api_checks_create)
@@ -108,7 +115,7 @@ def setup_routes(app: web.Application):
     r.add_post("/api/cases/open", api_games.api_cases_open)
     r.add_post("/api/cases/history", api_games.api_cases_history)
 
-    # админ-логи кейсов (новое)
+    # админ-логи кейсов
     r.add_post("/api/admin/cases_logs", api_games.api_admin_cases_logs)
 
 
