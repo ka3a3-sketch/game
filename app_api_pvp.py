@@ -214,7 +214,7 @@ def _generate_result(mode, players, bank, seed):
             "end": [end[0], end[1]],
             "angle": angle,
         })
-        cx, cy = end
+        cx, cy = end[0], end[1]   # ФИКС: end — кортеж (x, y, bounced)
     return {
         "mode": "br",
         "winner_idx": winner_idx,
@@ -269,7 +269,18 @@ async def _start_match(queue):
     players = queue["players"]
     bank = round(sum(p["bet"] for p in players), 4)
     seed = secrets.randbelow(10 ** 9)
-    result = _generate_result(queue["mode"], players, bank, seed)
+    logging.info(f"[PVP] _start_match: mode={queue['mode']} players={len(players)} seed={seed}")
+
+    try:
+        result = _generate_result(queue["mode"], players, bank, seed)
+    except Exception as e:
+        logging.error(f"[PVP] _generate_result failed: {e}", exc_info=True)
+        await _refund_players(players)
+        queue["started"] = False
+        queue["room"] = None
+        queue["players"] = []
+        queue["timer_start"] = None
+        return None
 
     room = {
         "room_id": f"room_{secrets.token_hex(4)}",
@@ -286,7 +297,7 @@ async def _start_match(queue):
     try:
         await db.update_balance(int(winner["id"]), result["payout"], is_demo=False)
     except Exception as e:
-        logging.error(f"[PVP] payout failed: {e}; refunding all")
+        logging.error(f"[PVP] payout failed: {e}; refunding all", exc_info=True)
         await _refund_players(players)
         queue["started"] = False
         queue["room"] = None
@@ -303,7 +314,7 @@ async def _start_match(queue):
                 result["payout"], _json.dumps(players), seed
             )
     except Exception as e:
-        logging.error(f"[PVP] pvp_games log failed: {e}")
+        logging.error(f"[PVP] pvp_games log failed: {e}", exc_info=True)
 
     for p in players:
         st.pvp_active.pop(int(p["id"]), None)
@@ -374,7 +385,7 @@ async def api_pvp_queue_join(request):
     try:
         await db.deduct_bet(user_id, bet, is_demo=False)
     except Exception as e:
-        logging.error(f"[PVP] deduct_bet failed: {e}")
+        logging.error(f"[PVP] deduct_bet failed: {e}", exc_info=True)
         return web.json_response({"error": "Ошибка списания"}, status=500)
 
     fname = user_data.get("first_name") or f"Игрок {user_id}"
@@ -588,11 +599,6 @@ async def api_pvp_queue_add_bet(request):
     return web.json_response({"status": "ok", "bet": me["bet"]})
 
 async def api_pvp_queue_watch(request):
-    """
-    Публичный обзор очередей для наблюдателей.
-    Возвращает игроков в каждом режиме (включая ставки) и таймер.
-    Не требует быть в очереди.
-    """
     user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
     if not user_data:
         return web.json_response({"error": "Unauthorized"}, status=401)
