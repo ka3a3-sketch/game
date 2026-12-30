@@ -5,6 +5,7 @@ PVP Arena (Ice Arena) — глобальная очередь на режим + 
 
 RACE-FIX: _start_match синхронно ставит started=True и room до любых await.
 REFUND-FIX: при любой ошибке (payout, БД, отмена, потеря очереди) — возврат ставки.
+WATCHER: /api/pvp/queue/watch отдаёт состояние очередей для наблюдателей.
 """
 import math
 import time
@@ -28,7 +29,7 @@ PVP_MAX_BET = 2.0
 PVP_TIMER_SEC = 15
 PVP_LOCK_ADD_SEC = 5
 PVP_JOIN_WINDOW_SEC = 10
-PVP_CURSOR_START = 0.125   # СИНХРОНИЗИРОВАНО с pvp.js
+PVP_CURSOR_START = 0.125
 
 PVP_MODES = {
     "quick": {"min": 2, "max": 10, "label": "Быстрая игра"},
@@ -108,7 +109,6 @@ def _plan_shot(sx, sy, tx, ty, rand, want_bounces=5,
         if d < 22 and bounces >= want_bounces:
             break
     if not best:
-        # Fallback: один прямой выстрел, но с большей скоростью, чтобы долететь
         path = _simulate_path(sx, sy, base_angle, max_speed * 0.6, max_len=max_len)
         end = path[-1]
         best = (path, base_angle, end, 0, math.hypot(end[0] - tx, end[1] - ty))
@@ -252,7 +252,6 @@ def _players_public(queue_or_room, mode):
     ]
 
 async def _refund_players(players):
-    """Возврат ставок всем игрокам очереди. Ошибки refund логируются."""
     for p in players:
         try:
             await db.update_balance(int(p["id"]), p["bet"], is_demo=False)
@@ -261,10 +260,6 @@ async def _refund_players(players):
         st.pvp_active.pop(int(p["id"]), None)
 
 async def _start_match(queue):
-    """
-    RACE-FIX: started=True и room ставятся синхронно до любых await.
-    REFUND-FIX: при ошибке payout — вернуть всем, сбросить started.
-    """
     if queue.get("started"):
         return queue.get("room")
 
@@ -345,7 +340,6 @@ async def api_pvp_queue_join(request):
 
     await db.save_user_profile(user_id, user_data)
 
-    # === Проверка: юзер уже в очереди ===
     existing = st.pvp_active.get(user_id)
     if existing:
         q_old = _find_queue(existing.get("queue_id"))
@@ -355,7 +349,6 @@ async def api_pvp_queue_join(request):
                     {"error": "Вы уже в очереди другого режима. Отмените или дождитесь матча."},
                     status=400
                 )
-            # Уже в этой очереди — вернуть инфо
             me = next((p for p in q_old["players"] if int(p["id"]) == user_id), None)
             return web.json_response({
                 "queue_id": q_old["id"],
@@ -366,7 +359,6 @@ async def api_pvp_queue_join(request):
         else:
             st.pvp_active.pop(user_id, None)
 
-    # === Проверка can_join (если очередь уже с таймером) ===
     q = _find_queue_for_mode(mode)
     if q and q.get("timer_start"):
         elapsed = time.time() - q["timer_start"]
@@ -406,7 +398,7 @@ async def api_pvp_queue_join(request):
     if not q["timer_start"] and len(q["players"]) >= 2:
         q["timer_start"] = time.time()
 
-    st.pvp_active[user_id] = {"queue_id": q["id"], "mode": mode}
+    st.pvp_active[user_id] = {"queue_id": q["id"], "mode": mode, "bet": bet}
 
     return web.json_response({
         "queue_id": q["id"], "mode": mode, "bet": bet, "already": False,
@@ -429,12 +421,8 @@ async def api_pvp_queue_poll(request):
 
     q = _find_queue(queue_id)
     if not q:
-        # === Очередь исчезла — вернуть ставку, если юзер был в ней ===
         active = st.pvp_active.get(user_id)
         if active and active.get("queue_id") == queue_id:
-            # Мы не знаем точный bet, но он был в active?
-            # Чтобы вернуть — надо было сохранить bet в active.
-            # Возвращаем по active.get("bet"), если есть.
             bet_to_refund = active.get("bet")
             if bet_to_refund:
                 try:
@@ -531,7 +519,6 @@ async def api_pvp_queue_cancel(request):
 
     st.pvp_active.pop(user_id, None)
 
-    # === Если после отмены осталось < 2 — сбросить таймер ===
     if len(q["players"]) < 2 and q.get("timer_start"):
         q["timer_start"] = None
 
@@ -595,7 +582,42 @@ async def api_pvp_queue_add_bet(request):
         return web.json_response({"error": "Ошибка списания"}, status=500)
 
     me["bet"] = round(me["bet"] + delta, 4)
+    active = st.pvp_active.get(user_id)
+    if active:
+        active["bet"] = me["bet"]
     return web.json_response({"status": "ok", "bet": me["bet"]})
+
+async def api_pvp_queue_watch(request):
+    """
+    Публичный обзор очередей для наблюдателей.
+    Возвращает игроков в каждом режиме (включая ставки) и таймер.
+    Не требует быть в очереди.
+    """
+    user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
+    if not user_data:
+        return web.json_response({"error": "Unauthorized"}, status=401)
+
+    out = {}
+    for mode in PVP_MODES:
+        q = _find_queue_for_mode(mode)
+        if not q:
+            out[mode] = {
+                "players": [],
+                "timer_started": False,
+                "time_left": None,
+                "started": False,
+            }
+            continue
+        timer_start = q.get("timer_start")
+        elapsed = time.time() - timer_start if timer_start else 0
+        time_left = max(0.0, PVP_TIMER_SEC - elapsed) if timer_start else None
+        out[mode] = {
+            "players": _players_public(q, mode) if q["players"] else [],
+            "timer_started": bool(timer_start),
+            "time_left": time_left,
+            "started": bool(q.get("started")),
+        }
+    return web.json_response({"queues": out})
 
 async def api_pvp_history(request):
     user_data = db.validate_telegram_data(request.headers.get("Authorization", ""))
