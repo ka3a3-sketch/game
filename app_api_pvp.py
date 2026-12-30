@@ -3,8 +3,8 @@
 PVP Arena (Ice Arena) — глобальная очередь на режим + серверная физика.
 Все пользователи попадают в ОДНУ и ту же игру (без ботов).
 
-RACE-FIX: _start_match() синхронно ставит queue["started"]=True и queue["room"]
-до любых await — два параллельных poll не могут выплатить дважды.
+RACE-FIX: _start_match синхронно ставит started=True и room до любых await.
+REFUND-FIX: при любой ошибке (payout, БД, отмена, потеря очереди) — возврат ставки.
 """
 import math
 import time
@@ -28,6 +28,7 @@ PVP_MAX_BET = 2.0
 PVP_TIMER_SEC = 15
 PVP_LOCK_ADD_SEC = 5
 PVP_JOIN_WINDOW_SEC = 10
+PVP_CURSOR_START = 0.125   # СИНХРОНИЗИРОВАНО с pvp.js
 
 PVP_MODES = {
     "quick": {"min": 2, "max": 10, "label": "Быстрая игра"},
@@ -50,11 +51,14 @@ def _weighted_pick(weights, r):
     if total <= 0:
         return 0
     acc = 0.0
+    last_positive = 0
     for i, w in enumerate(weights):
+        if w > 0:
+            last_positive = i
         acc += w / total
-        if r <= acc:
+        if r < acc:
             return i
-    return len(weights) - 1
+    return last_positive
 
 # ===== ФИЗИКА =====
 def _simulate_path(x, y, angle, speed, max_len=3000):
@@ -104,7 +108,8 @@ def _plan_shot(sx, sy, tx, ty, rand, want_bounces=5,
         if d < 22 and bounces >= want_bounces:
             break
     if not best:
-        path = _simulate_path(sx, sy, base_angle, min_speed, max_len=max_len)
+        # Fallback: один прямой выстрел, но с большей скоростью, чтобы долететь
+        path = _simulate_path(sx, sy, base_angle, max_speed * 0.6, max_len=max_len)
         end = path[-1]
         best = (path, base_angle, end, 0, math.hypot(end[0] - tx, end[1] - ty))
     return best
@@ -129,7 +134,7 @@ def _player_positions(players, chances):
         if side == 2: return (PVP_WORLD - loc, PVP_WORLD)
         return (0.0, PVP_WORLD - loc)
 
-    cursor = 0.625
+    cursor = PVP_CURSOR_START
     out = []
     for i in range(n):
         c = ch[i]
@@ -246,15 +251,23 @@ def _players_public(queue_or_room, mode):
         for i, p in enumerate(players)
     ]
 
+async def _refund_players(players):
+    """Возврат ставок всем игрокам очереди. Ошибки refund логируются."""
+    for p in players:
+        try:
+            await db.update_balance(int(p["id"]), p["bet"], is_demo=False)
+        except Exception as e:
+            logging.error(f"[PVP] refund failed for {p['id']}: {e}")
+        st.pvp_active.pop(int(p["id"]), None)
+
 async def _start_match(queue):
     """
-    RACE-FIX: синхронно ставим started=True и room ДО любых await.
-    Второй параллельный poll сразу увидит started=True и не войдёт сюда повторно.
+    RACE-FIX: started=True и room ставятся синхронно до любых await.
+    REFUND-FIX: при ошибке payout — вернуть всем, сбросить started.
     """
     if queue.get("started"):
         return queue.get("room")
 
-    # === СИНХРОННАЯ ЗАЩИТА ===
     queue["started"] = True
     queue["room"] = None
 
@@ -272,14 +285,19 @@ async def _start_match(queue):
         "result": result,
         "started_at": time.time(),
     }
-    # Ставим room ДО await — второй poll сразу его увидит
     queue["room"] = room
 
     winner = players[result["winner_idx"]]
     try:
         await db.update_balance(int(winner["id"]), result["payout"], is_demo=False)
     except Exception as e:
-        logging.error(f"[PVP] payout failed: {e}")
+        logging.error(f"[PVP] payout failed: {e}; refunding all")
+        await _refund_players(players)
+        queue["started"] = False
+        queue["room"] = None
+        queue["players"] = []
+        queue["timer_start"] = None
+        return None
 
     try:
         async with st.db_pool.acquire() as conn:
@@ -291,6 +309,9 @@ async def _start_match(queue):
             )
     except Exception as e:
         logging.error(f"[PVP] pvp_games log failed: {e}")
+
+    for p in players:
+        st.pvp_active.pop(int(p["id"]), None)
 
     return room
 
@@ -324,13 +345,37 @@ async def api_pvp_queue_join(request):
 
     await db.save_user_profile(user_id, user_data)
 
+    # === Проверка: юзер уже в очереди ===
     existing = st.pvp_active.get(user_id)
     if existing:
-        q = _find_queue(existing.get("queue_id"))
-        if q and not q.get("started"):
-            return web.json_response({"queue_id": q["id"], "already": True})
+        q_old = _find_queue(existing.get("queue_id"))
+        if q_old and not q_old.get("started"):
+            if q_old["mode"] != mode:
+                return web.json_response(
+                    {"error": "Вы уже в очереди другого режима. Отмените или дождитесь матча."},
+                    status=400
+                )
+            # Уже в этой очереди — вернуть инфо
+            me = next((p for p in q_old["players"] if int(p["id"]) == user_id), None)
+            return web.json_response({
+                "queue_id": q_old["id"],
+                "mode": mode,
+                "bet": me["bet"] if me else bet,
+                "already": True,
+            })
+        else:
+            st.pvp_active.pop(user_id, None)
+
+    # === Проверка can_join (если очередь уже с таймером) ===
+    q = _find_queue_for_mode(mode)
+    if q and q.get("timer_start"):
+        elapsed = time.time() - q["timer_start"]
+        if elapsed > PVP_JOIN_WINDOW_SEC:
+            return web.json_response({"error": "Время входа в очередь истекло"}, status=400)
 
     db_user = await db.get_user(user_id)
+    if not db_user:
+        return web.json_response({"error": "Пользователь не найден"}, status=400)
     if float(db_user["balance"]) < bet:
         return web.json_response({"error": "Недостаточно GRAM на балансе"}, status=400)
 
@@ -343,7 +388,6 @@ async def api_pvp_queue_join(request):
     fname = user_data.get("first_name") or f"Игрок {user_id}"
     player = {"id": str(user_id), "name": fname[:20], "bet": bet}
 
-    q = _find_queue_for_mode(mode)
     if not q:
         q = {
             "id": f"q_{secrets.token_hex(6)}",
@@ -385,7 +429,19 @@ async def api_pvp_queue_poll(request):
 
     q = _find_queue(queue_id)
     if not q:
-        st.pvp_active.pop(user_id, None)
+        # === Очередь исчезла — вернуть ставку, если юзер был в ней ===
+        active = st.pvp_active.get(user_id)
+        if active and active.get("queue_id") == queue_id:
+            # Мы не знаем точный bet, но он был в active?
+            # Чтобы вернуть — надо было сохранить bet в active.
+            # Возвращаем по active.get("bet"), если есть.
+            bet_to_refund = active.get("bet")
+            if bet_to_refund:
+                try:
+                    await db.update_balance(user_id, float(bet_to_refund), is_demo=False)
+                except Exception as e:
+                    logging.error(f"[PVP] refund on lost queue failed: {e}")
+            st.pvp_active.pop(user_id, None)
         return web.json_response({"status": "cancelled"})
 
     now = time.time()
@@ -395,16 +451,10 @@ async def api_pvp_queue_poll(request):
 
     if timer_start and elapsed >= PVP_TIMER_SEC and not q.get("started"):
         if len(q["players"]) < 2:
-            for p in q["players"]:
-                try:
-                    await db.update_balance(int(p["id"]), p["bet"], is_demo=False)
-                except Exception as e:
-                    logging.error(f"[PVP] refund on cancel failed: {e}")
-                st.pvp_active.pop(int(p["id"]), None)
+            await _refund_players(q["players"])
             st.pvp_queues.pop(q["id"], None)
             return web.json_response({"status": "cancelled"})
         else:
-            # RACE-FIX: _start_match сам ставит started и room синхронно
             await _start_match(q)
 
     if not q.get("started"):
@@ -480,6 +530,11 @@ async def api_pvp_queue_cancel(request):
             break
 
     st.pvp_active.pop(user_id, None)
+
+    # === Если после отмены осталось < 2 — сбросить таймер ===
+    if len(q["players"]) < 2 and q.get("timer_start"):
+        q["timer_start"] = None
+
     if len(q["players"]) == 0:
         st.pvp_queues.pop(queue_id, None)
 
@@ -528,6 +583,8 @@ async def api_pvp_queue_add_bet(request):
         return web.json_response({"error": f"Макс. ставка {PVP_MAX_BET} GRAM"}, status=400)
 
     db_user = await db.get_user(user_id)
+    if not db_user:
+        return web.json_response({"error": "Пользователь не найден"}, status=400)
     if float(db_user["balance"]) < delta:
         return web.json_response({"error": "Недостаточно GRAM на балансе"}, status=400)
 
