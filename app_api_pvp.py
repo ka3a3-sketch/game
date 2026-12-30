@@ -241,6 +241,7 @@ def _players_public(queue_or_room, mode):
             "chance": chances[i],
             "x": pos[i][0],
             "y": pos[i][1],
+            "idx": i,
         }
         for i, p in enumerate(players)
     ]
