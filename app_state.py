@@ -44,6 +44,10 @@ active_crash_games = {}
 STALE_SECONDS = 600
 SELL_RATE = 0.90
 
+# ===== PVP ARENA STATE =====
+pvp_queues = {}   # queue_id -> dict
+pvp_active = {}   # user_id (int) -> {"queue_id": str, "mode": str}
+
 # ===== BUSINESS CONSTANTS =====
 REF_PERCENT = 0.10
 REF_MIN_CLAIM = 3.0

@@ -65,11 +65,12 @@ async def api_get_balance(request):
         0.0, float(result["balance"]) - float(result["wager_needed"])
     )
     result["is_admin"] = (int(user_id) == int(st.ADMIN_TELEGRAM_ID))
-    result["restrictions"] = {
+        result["restrictions"] = {
         "withdraw_blocked": await db.has_restriction(user_id, "withdraw"),
         "games_blocked": await db.has_restriction(user_id, "games"),
         "blocked_games": [
-            g for g in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow")
+            g for g in ("mines", "upgrade", "crash", "dice", "escape",
+                        "reis", "plinko", "cow", "cases", "pvp")
             if await db.is_game_disabled(g) or await db.has_restriction(user_id, g)
         ],
     }

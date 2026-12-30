@@ -126,7 +126,6 @@ async def init_db():
             )
         """, "CREATE promo_codes")
 
-        # ===== PROMO CASE columns =====
         await _safe_migrate(conn, "ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS case_id TEXT", "ADD promo_codes.case_id")
         await _safe_migrate(conn, "ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS req_deposit DOUBLE PRECISION DEFAULT 0", "ADD promo_codes.req_deposit")
         await _safe_migrate(conn, "ALTER TABLE promo_codes ADD COLUMN IF NOT EXISTS req_deposit_days INT DEFAULT 30", "ADD promo_codes.req_deposit_days")
@@ -262,7 +261,6 @@ async def init_db():
 
         await _safe_migrate(conn, "CREATE INDEX IF NOT EXISTS user_restrictions_until_idx ON user_restrictions(until)", "INDEX user_restrictions.until")
 
-        # ===== CASES =====
         await _safe_migrate(conn, """
             CREATE TABLE IF NOT EXISTS case_openings (
                 id SERIAL PRIMARY KEY,
@@ -278,7 +276,6 @@ async def init_db():
         """, "CREATE case_openings")
         await _safe_migrate(conn, "CREATE INDEX IF NOT EXISTS case_openings_user_idx ON case_openings(user_id)", "INDEX case_openings.user_id")
 
-        # ===== CASES: free 1 раз в день =====
         await _safe_migrate(conn, """
             CREATE TABLE IF NOT EXISTS case_daily_opens (
                 id SERIAL PRIMARY KEY,
@@ -289,6 +286,23 @@ async def init_db():
                 UNIQUE(user_id, case_id, opened_date)
             )
         """, "CREATE case_daily_opens")
+
+        # ===== PVP games log =====
+        await _safe_migrate(conn, """
+            CREATE TABLE IF NOT EXISTS pvp_games (
+                id SERIAL PRIMARY KEY,
+                mode TEXT,
+                bank DOUBLE PRECISION,
+                winner_id BIGINT,
+                payout DOUBLE PRECISION,
+                players_json TEXT,
+                seed BIGINT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """, "CREATE pvp_games")
+        await _safe_migrate(conn,
+            "CREATE INDEX IF NOT EXISTS pvp_games_created_idx ON pvp_games(created_at DESC)",
+            "INDEX pvp_games.created_at")
 
     logging.info("[DB] init_db finished")
 
@@ -402,10 +416,7 @@ async def resolve_user(target: str):
         return None
 
 
-# ===== SETTINGS (ФИКС JSONB) =====
-
 async def get_settings():
-    """Читает настройки. Обрабатывает старое двойное кодирование строк."""
     if time.time() - st._settings_cache["ts"] < 10:
         return st._settings_cache["data"]
     try:
@@ -414,7 +425,6 @@ async def get_settings():
         data = {}
         for r in rows:
             v = r["value"]
-            # Если пришла строка (старый формат json.dumps) — пробуем распарсить
             if isinstance(v, str):
                 try:
                     v = json.loads(v)
@@ -428,7 +438,6 @@ async def get_settings():
 
 
 async def set_setting(key, value):
-    """Сохраняет настройку. Передаёт Python-объект напрямую (asyncpg сам кодирует в JSONB)."""
     try:
         async with st.db_pool.acquire() as conn:
             await conn.execute("""
@@ -477,9 +486,11 @@ async def has_restriction(user_id, restriction):
         return True
     if restriction == "withdraw" and await is_withdraw_disabled():
         return True
-    if restriction in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow", "cases", "games"):
+    if restriction in ("mines", "upgrade", "crash", "dice", "escape",
+                       "reis", "plinko", "cow", "cases", "pvp", "games"):
         if restriction == "games":
-            for g in ("mines", "upgrade", "crash", "dice", "escape", "reis", "plinko", "cow"):
+            for g in ("mines", "upgrade", "crash", "dice", "escape",
+                      "reis", "plinko", "cow", "cases", "pvp"):
                 if await is_game_disabled(g):
                     return True
             restr = await get_user_restrictions(user_id)
