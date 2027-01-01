@@ -267,6 +267,18 @@ async def api_deposit(request):
     except Exception as e:
         logging.error(f"[DEPOSIT] ref reward failed: {e}")
 
+    # бонус из адвент-календаря: одноразовый, 24 часа, максимум 10 GRAM
+    async with st.db_pool.acquire() as conn:
+        adv_pct = await conn.fetchval(
+            "WITH old AS (SELECT user_id, adv_bonus_pct FROM users WHERE user_id = $1 "
+            "AND adv_bonus_until > now() AND adv_bonus_pct > 0 FOR UPDATE) "
+            "UPDATE users u SET adv_bonus_pct = 0 FROM old WHERE u.user_id = old.user_id "
+            "RETURNING old.adv_bonus_pct", user_id
+        )
+    if adv_pct:
+        bonus_amount += round(min(amount_real * float(adv_pct) / 100.0, 10.0), 4)
+        bonus_pct += float(adv_pct)
+
     credited = amount_real + bonus_amount
     new_bal = await db.update_balance(user_id, credited, is_demo=False)
     return web.json_response({
