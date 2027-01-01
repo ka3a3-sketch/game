@@ -163,10 +163,11 @@ async def raffle_create(uid, user, data):
                 "INSERT INTO raffles(owner_id,owner_name,channels,price,ends_at) VALUES($1,$2,$3,$4,$5) RETURNING id",
                 uid, user.get("first_name", "Игрок"), channels, price,
                 datetime.now(timezone.utc) + timedelta(days=days))
-            rows = [(g, f"{g} GRAM", None, None) for g in grams]
-            rows += [(0.0, g["gift_name"], g["gift_slug"], g["gift_price"]) for g in gifts]
+            rows = [(g, f"{g} GRAM", None, None, False, None) for g in grams]
+            rows += [(0.0, g["gift_name"], g["gift_slug"], g["gift_price"], g["is_deposit"], g["nft_name"]) for g in gifts]
             await c.executemany(
-                "INSERT INTO raffle_prizes(raffle_id,place,amount,name,slug,gift_price) VALUES($1,$2,$3,$4,$5,$6)",
+                "INSERT INTO raffle_prizes(raffle_id,place,amount,name,slug,gift_price,is_deposit,nft_name) "
+                "VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
                 [(rid, i + 1, *row) for i, row in enumerate(rows)])
     return web.json_response({"status": "success"})
 
@@ -252,8 +253,9 @@ async def finish_raffle(r):
                 to = winner or r["owner_id"]  # неразыгранное возвращается создателю
                 if p["slug"]:
                     await c.execute(
-                        "INSERT INTO user_gifts(user_id,gift_slug,gift_name,gift_price,is_demo) "
-                        "VALUES($1,$2,$3,$4,FALSE)", to, p["slug"], p["name"], p["gift_price"])
+                        "INSERT INTO user_gifts(user_id,gift_slug,gift_name,gift_price,is_demo,is_deposit,nft_name) "
+                        "VALUES($1,$2,$3,$4,FALSE,$5,$6)", to, p["slug"], p["name"], p["gift_price"],
+                        p["is_deposit"], p["nft_name"])
                 else:
                     await c.execute("UPDATE users SET balance=balance+$1 WHERE user_id=$2", p["amount"], to)
                 await c.execute("UPDATE raffle_prizes SET winner_id=$1 WHERE raffle_id=$2 AND place=$3",

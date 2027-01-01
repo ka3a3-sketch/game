@@ -662,12 +662,12 @@ async def api_giftwheel_inventory(request):
     user_id = user_data.get("id")
     async with st.db_pool.acquire() as conn:
         rows = await conn.fetch(
-            "SELECT id, gift_slug, gift_name, gift_price, is_demo FROM user_gifts WHERE user_id = $1 ORDER BY id DESC",
+            "SELECT id, gift_slug, gift_name, gift_price, is_demo, is_deposit FROM user_gifts WHERE user_id = $1 ORDER BY id DESC",
             user_id
         )
     return web.json_response({"inventory": [
         {"uid": r["id"], "slug": r["gift_slug"], "name": r["gift_name"],
-         "price": r["gift_price"], "is_demo": r["is_demo"]}
+         "price": r["gift_price"], "is_demo": r["is_demo"], "is_deposit": r["is_deposit"]}
         for r in rows
     ]})
 
@@ -699,6 +699,15 @@ async def api_giftwheel_sell(request):
             else:
                 real_total += price
 
+        dep_value = await conn.fetchval(
+            "SELECT COALESCE(SUM(gift_price), 0) FROM user_gifts WHERE user_id = $1 "
+            "AND id = ANY($2::int[]) AND is_deposit AND NOT is_demo", user_id, uids
+        )
+        if dep_value:  # проданный депозитный NFT тоже нужно отыграть
+            await conn.execute(
+                "UPDATE users SET wager_needed = COALESCE(wager_needed, 0) + $1 WHERE user_id = $2",
+                float(dep_value) * st.SELL_RATE * st.DEPOSIT_WAGER, user_id
+            )
         await conn.execute(
             "DELETE FROM user_gifts WHERE user_id = $1 AND id = ANY($2::int[])", user_id, uids
         )
