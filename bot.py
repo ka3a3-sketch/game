@@ -27,6 +27,7 @@ import app_prices as prices
 import app_api_users as api_users
 import app_api_games as api_games
 import app_api_pvp as api_pvp
+import app_api_events as api_events
 
 # 3) хендлеры — регистрируют @dp.* (важно импортировать до start_polling)
 import app_handlers as handlers  # noqa: F401
@@ -142,6 +143,8 @@ async def main():
         # 2) Веб-сервер
         app = web.Application(middlewares=[api_users.db_middleware])
         setup_routes(app)
+        await api_events.init_events()
+        api_events.setup(app.router)
 
         # 3) CORS
         try:
@@ -169,6 +172,7 @@ async def main():
         # 5) Фоновые лупы
         asyncio.create_task(prices.price_updater_loop())
         asyncio.create_task(prices.check_expiration_loop())
+        asyncio.create_task(api_events.raffle_loop())
 
         # 6) Кнопка меню (WebApp)
         try:
